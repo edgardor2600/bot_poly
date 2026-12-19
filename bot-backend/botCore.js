@@ -36,7 +36,7 @@ const MAX_SPREAD_CENTS = getNumberEnv("MAX_SPREAD_CENTS", 0.03);
 const MIN_BOOK_DEPTH_USD = getNumberEnv("MIN_BOOK_DEPTH_USD", 15);
 const MIN_AI_CONFIDENCE = getNumberEnv("MIN_AI_CONFIDENCE", 70);
 const MIN_NET_EDGE_PCT = getNumberEnv("MIN_NET_EDGE_PCT", 4.5);
-export const STRATEGY_VERSION = getEnv("STRATEGY_VERSION", "v3.4.0-crypto-oracle");
+export const STRATEGY_VERSION = getEnv("STRATEGY_VERSION", "v4.0.0-btc-swing");
 export const ALLOWED_TRADING_CATEGORIES = ["CRYPTO"];
 const CRITICAL_LOOP_LOCK_TTL_SECONDS = Math.max(30, Math.floor(getNumberEnv("CRITICAL_LOOP_LOCK_TTL_SECONDS", 180)));
 const DB_READINESS_TTL_MS = Math.max(30_000, Math.floor(getNumberEnv("DB_READINESS_TTL_MS", 300_000)));
@@ -483,15 +483,12 @@ function hydrateCapitalFromLocalState() {
 
 function calcStopLoss(entryPrice, entryBid = null) {
   const pctStop = entryPrice * (1 - botState.config.stopLoss / 100);
-  // v3.4.0: SL adaptativo por precio de entrada (tabla completa):
-  //   entry >= 0.65  → 3.5¢ bajo bid  (tokens caros: se mueven despacio, SL estrecho)
-  //   entry 0.40-0.64 → 4.2¢ bajo bid  (zona central, igual que v3.2.0)
-  //   entry 0.30-0.39 → 6.0¢ bajo bid  (tokens baratos: spread proporcional alto)
-  // Lógica: tokens de alto precio (NO de alta certeza) tienen inercia pequeña; un SL
-  // de 4.2¢ era demasiado ancho y dejaba que el mercado se moviera -6% antes de cortar.
-  // Con 3.5¢ cortamos más rápido las pérdidas en contratos "above $X" de alto precio.
+  // v4.0.0-btc-swing: SL calibrado para swing (sin morir en ruido de 3¢ pero acotado para R:R >= 1.5x).
+  //   entry >= 0.65  → 4.5¢ bajo bid
+  //   entry 0.40-0.64 → 5.5¢ bajo bid
+  //   entry 0.30-0.39 → 6.0¢ bajo bid
   const ep = Number.isFinite(entryPrice) ? entryPrice : 0.5;
-  const slGap = ep >= 0.65 ? 0.035 : ep >= 0.40 ? 0.042 : 0.060;
+  const slGap = ep >= 0.65 ? 0.045 : ep >= 0.40 ? 0.055 : 0.060;
   const tickFloor = (Number.isFinite(entryBid) && entryBid > 0)
     ? (entryBid - slGap)
     : (entryPrice - slGap - 0.006); // fallback sin bid: gap + 0.6¢ extra
@@ -500,17 +497,18 @@ function calcStopLoss(entryPrice, entryBid = null) {
 }
 
 function calcTakeProfit(entryPrice, fairProb = null) {
-  // Volatilidad binaria simétrica sigma_bin = sqrt(p*(1-p))
-  // v3.2.0: Calibrado a +3.8¢ - +4.5¢ (Maker Limit 0% fee) tras auditar que 6 trades en v3.1.0 llegaron a +5.0¢ de MFE,
-  // quedaron a 0.7¢ del TP de +5.8¢ y se devolvieron a TRAILING_STOP pagando 1000 bps de fee Taker.
+  // v4.0.0-btc-swing: Fin del scalping de +4¢.
+  // Auditoría v3.4.0 (103 trades): TP de +3.6¢–4.4¢ producía payoff 0.31 y perdía incluso con 61.5% WR.
+  // Ahora buscamos objetivos swing de +10.0¢ a +16.0¢ (hasta +18.0¢ si fairProb lo respalda)
+  // para que cada acierto compense 2x–3x un stop-loss y diluya el peso de las comisiones.
   const p = Math.max(0.05, Math.min(0.95, Number(entryPrice) || 0.5));
   const binarySigma = Math.sqrt(Math.max(0.04, p * (1 - p)));
-  const sigmaTargetStep = Math.max(0.036, Math.min(0.044, 0.090 * binarySigma));
+  const sigmaTargetStep = Math.max(0.100, Math.min(0.160, 0.28 * binarySigma));
   let target = p + sigmaTargetStep;
-  if (Number.isFinite(fairProb) && fairProb > p + 0.036) {
-    target = Math.max(p + 0.036, Math.min(fairProb - 0.005, p + 0.045));
+  if (Number.isFinite(fairProb) && fairProb > p + 0.100) {
+    target = Math.max(p + 0.100, Math.min(fairProb - 0.010, p + 0.180));
   }
-  return parseFloat(Math.min(0.96, target).toFixed(4));
+  return parseFloat(Math.min(0.95, target).toFixed(4));
 }
 
 function calcMaxHoldAt(openTs) {
@@ -1093,7 +1091,8 @@ function computeSignalScore(prelimScore = 0, conf = 0, edgePct = 0, confluenceSc
 
 export function isCryptoTargetPriceMarket(question = "") {
   const q = String(question || "");
-  const hasSupportedSpotAsset = /\b(bitcoin|btc|ethereum|eth|solana|sol|xrp|ripple|dogecoin|doge)\b/i.test(q);
+  // v4.0.0-btc-swing: ETH y altcoins apagados tras auditoría v3.4.0 (ETH: 30.4% WR, 3 TP vs 16 SL, -$2.70).
+  const hasSupportedSpotAsset = /\b(bitcoin|btc)\b/i.test(q);
   const hasExplicitDollarTarget = /\$([0-9]{1,3}(?:,[0-9]{3})+|[0-9]+(?:\.[0-9]+)?)\s*(k)?\b/i.test(q);
   const isUpOrDownNoTarget = /\bup or down\b/i.test(q) && !hasExplicitDollarTarget;
   return hasSupportedSpotAsset && hasExplicitDollarTarget && !isUpOrDownNoTarget;
@@ -3408,7 +3407,7 @@ Return JSON with this exact schema:
       bookQuality: selectedBook.spreadPct <= 3.5 && selectedBook.spreadAbs <= 0.025 && effectiveObi >= -0.05 && (!hasL2Asks || bookWalk.isBuyFullyExecutable),
       orderflowAlignment: (effectiveObi + sideTapeImbalance) >= 0.10 || (whaleSideCount >= 1 && sideTapeImbalance >= 0),
       catalystOrMath: (hasFreshNews && !lacksCatalyst && !tetlockGuard.vetoD_PricedIn) || (effectiveObi >= 0.35 && sideTapeImbalance >= 0.20),
-      positiveExpectancy: netEdgePct >= MIN_NET_EDGE_PCT && conf >= 70 && rewardToRisk >= 0.85,
+      positiveExpectancy: netEdgePct >= MIN_NET_EDGE_PCT && conf >= 70 && rewardToRisk >= 1.50,
     };
 
     const hardVetoes = [];
@@ -4022,14 +4021,14 @@ export async function fastSyncTrades() {
           const exactBreakEvenPx = trueCostBasisPerShare + beExitFrictionPerShare;
           const exactBreakEvenFloor = parseFloat(Math.max(exactBreakEvenPx, entryPrice + 0.015).toFixed(4));
 
-          // v3.2.0: Reducir colchón de activación a +0.2¢ sobre exactBreakEvenFloor (o +2.8¢ sobre entrada)
-          // para evitar que trades que suben +3.0¢ a +4.0¢ (casos T-MWD52BUCVB2X, T-MWBUZFFMXL1V, T-MWAJZUJ6LLVC)
-          // se queden a 0.1¢ de armar el Break-Even y se devuelvan hasta STOP_LOSS.
-          const timeDecayBeFactor = lifeRatio >= 0.50 ? (1.0 - 0.35 * ((lifeRatio - 0.50) / 0.50)) : 1.0;
-          const beNoiseCushion    = Math.max(0.002, 0.006 * binarySigma * timeDecayBeFactor);
+          // v4.0.0-btc-swing: Break-Even retrasado hasta ganancia swing real (+8.0¢ mínimo).
+          // Auditoría v3.4.0: 20/22 BREAK_EVEN (91%) llegaron a >= +3.2¢ (avg +3.9¢) y salieron
+          // pagando $1.07 en fees taker. Dejamos respirar el movimiento hacia el TP swing (+10¢ a +16¢).
+          const timeDecayBeFactor = lifeRatio >= 0.65 ? (1.0 - 0.25 * ((lifeRatio - 0.65) / 0.35)) : 1.0;
+          const beNoiseCushion    = Math.max(0.010, 0.020 * binarySigma * timeDecayBeFactor);
           const triggerPrice      = Math.max(
             exactBreakEvenFloor + beNoiseCushion,
-            entryPrice + Math.max(0.026, 0.052 * binarySigma * timeDecayBeFactor)
+            entryPrice + Math.max(0.080, 0.160 * binarySigma * timeDecayBeFactor)
           );
 
           if (!openTrade.breakEvenArmed && entryPrice > 0 && botState.config.breakEvenTriggerPct > 0 && livePx >= triggerPrice) {
@@ -4043,10 +4042,9 @@ export async function fastSyncTrades() {
           } else if (
             !openTrade.breakEvenArmed &&
             entryPrice > 0 &&
-            asNumber(openTrade.mfePrice, livePx) >= (entryPrice + 0.022)
+            asNumber(openTrade.mfePrice, livePx) >= (entryPrice + 0.065)
           ) {
-            // Protección de Medio-Stop por MFE (+2.2¢): si el trade ya avanzó >= +2.2¢ a favor pero aún no cubre el fee Taker completo,
-            // ceñir el Stop-Loss a (entryPrice - 1.5¢) para recortar el riesgo en un 70% y prohibir una caída completa de -20%.
+            // v4.0.0-btc-swing: Protección de Medio-Stop por MFE solo tras +6.5¢ (antes +2.2¢).
             const mfeReducedStop = parseFloat(Math.max(0.02, entryPrice - 0.015).toFixed(4));
             if (mfeReducedStop > asNumber(openTrade.stopLoss, 0) + 0.003) {
               openTrade.stopLoss = mfeReducedStop;
@@ -4055,10 +4053,10 @@ export async function fastSyncTrades() {
             }
           }
 
-          // ─── 2. Trailing Stop Adaptativo por Volatilidad Binaria (v3.2.0: Captura excursiones de +2.8¢ a +4.5¢) ──
-          // Se activa desde +2.8¢ sobre la entrada con distancia estrecha de ~1.0¢-1.4¢ para amarrar ganancias reales
-          const trailActivationPx = entryPrice + Math.max(0.026, 0.055 * binarySigma);
-          const dynamicTrailDist  = Math.max(0.010, 0.028 * binarySigma);
+          // ─── 2. Trailing Stop Swing por Volatilidad Binaria (v4.0.0: Captura excursiones de +9.5¢ a +16¢) ──
+          // Se activa solo tras +9.5¢ sobre la entrada con distancia de ~2.5¢–3.0¢ para dejar correr ganancias reales.
+          const trailActivationPx = entryPrice + Math.max(0.095, 0.200 * binarySigma);
+          const dynamicTrailDist  = Math.max(0.025, 0.060 * binarySigma);
 
           if (openTrade.breakEvenArmed && entryPrice > 0 && livePx >= trailActivationPx) {
             const trailedStop = parseFloat(Math.max(exactBreakEvenFloor, livePx - dynamicTrailDist).toFixed(4));
