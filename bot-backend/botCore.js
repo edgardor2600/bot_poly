@@ -3172,6 +3172,39 @@ export async function deepAnalyze(m, prelim) {
     oracleSkipReason = "Oráculo Cripto sin precio objetivo válido o sin datos Spot en Kraken";
   }
 
+  // Ahorro de tokens LLM: si el Oráculo Cripto ya determinó SKIP (sin ventaja >= 4.0¢ o vetado por régimen),
+  // retornamos inmediatamente sin llamar a Cerebras/Groq.
+  if (oracleAction === "SKIP") {
+    const defaultFeeRateBps = Math.max(
+      asNumber(m.takerBaseFee, 0),
+      asNumber(yesBook?.feeRateBps, 0),
+      asNumber(noBook?.feeRateBps, 0)
+    );
+    return {
+      action: "SKIP",
+      raw_action: "SKIP",
+      considered_side: consideredSide,
+      skip_reason: oracleSkipReason || "Oráculo Cripto sin ventaja bruta mínima (>= 4.0¢ sobre BestAsk)",
+      base_rate_prob: estYesProb,
+      evidence_likelihood_ratio: 1.0,
+      estimated_yes_prob: estYesProb,
+      confidence: 0,
+      edge_pct: Number((oracleGrossEdge * 100).toFixed(2)),
+      signal_types: [],
+      news_found: topSnippet !== "none" ? topSnippet : "",
+      news_source: topSource,
+      reasoning: `[PRE-LLM SKIP] ${oracleSkipReason || "Sin ventaja bruta del oráculo"} (sin llamada LLM)`,
+      risk: "LOW",
+      score: 0,
+      spot_price: cryptoQuant?.spot ?? null,
+      target_price: cryptoQuant?.targetPrice ?? null,
+      math_yes_prob: cryptoQuant?.mathYesProb ?? null,
+      fee_rate_bps: defaultFeeRateBps,
+      strategy_version: STRATEGY_VERSION,
+      _newsCached: usedCache,
+    };
+  }
+
   const yesBookStructureStr = yesBook?.isValid
     ? `BestBid=${(asNumber(yesBook.bestBid, 0) * 100).toFixed(1)}c BestAsk=${(asNumber(yesBook.bestAsk, 0) * 100).toFixed(1)}c Spread=${asNumber(yesBook.spreadPct, 0).toFixed(2)}% TopDepth=$${(yesBook.topLiquidityUsd ?? (asNumber(yesBook.bidDepthUsd, 0) + asNumber(yesBook.askDepthUsd, 0))).toFixed(0)} WOBI=${asNumber(yesBook.obi, 0) >= 0 ? "+" : ""}${asNumber(yesBook.obi, 0).toFixed(2)} ExecutionMode=MAKER_LIMIT_0_FEE Tradable=${yesTradable ? "YES" : "NO"}`
     : "UNAVAILABLE";
