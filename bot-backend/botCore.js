@@ -6,6 +6,31 @@ export { computeExecutableBookWalk, computePolymarketTakerFeeUsd };
 import { executeBuyOrder, executeSellOrder } from './tradeExecutor.js';
 import { REAL_TRADING_RULES, computeRealTradePlan, isSameAddress, sumOpenExposure } from './riskGuards.js';
 import { createRuntimeOwner, withRuntimeLock } from './runtimeLocks.js';
+import { evaluateSportsMarket, inferSportLeagueFromQuestion, computeNoVigProbabilities } from './engines/sportsOracle.js';
+import {
+  isExcludedCryptoMarket,
+  gatherVerifiedMarketNews,
+  evaluatePreLlmGate,
+  buildBlindSuperforecasterMessages,
+  evaluateBlindForecastEdge,
+} from './engines/newsSuperforecaster.js';
+import {
+  isV5StrategyVersion,
+  computeV5ExitTargets,
+  checkOfficialMarketResolution,
+  evaluateV5OpenTradeExit,
+  computeBrierCalibrationStats,
+} from './engines/resolutionEngine.js';
+export {
+  evaluateSportsMarket,
+  computeNoVigProbabilities,
+  isExcludedCryptoMarket,
+  buildBlindSuperforecasterMessages,
+  evaluateBlindForecastEdge,
+  computeV5ExitTargets,
+  evaluateV5OpenTradeExit,
+  computeBrierCalibrationStats,
+};
 
 dotenv.config();
 
@@ -30,14 +55,14 @@ const TAKE_PROFIT_PCT = getNumberEnv("TAKE_PROFIT_PCT", 10);
 const BREAK_EVEN_TRIGGER_PCT = getNumberEnv("BREAK_EVEN_TRIGGER_PCT", 4);
 const BREAK_EVEN_BUFFER_PCT = getNumberEnv("BREAK_EVEN_BUFFER_PCT", 0.5);
 const MAX_HOLD_HOURS = getNumberEnv("MAX_HOLD_HOURS", 24);
-const MAX_MARKET_DAYS = getNumberEnv("MAX_MARKET_DAYS", 30);
+const MAX_MARKET_DAYS = getNumberEnv("MAX_MARKET_DAYS", 45);
 const MAX_SPREAD_PCT = getNumberEnv("MAX_SPREAD_PCT", 4.0);
 const MAX_SPREAD_CENTS = getNumberEnv("MAX_SPREAD_CENTS", 0.03);
 const MIN_BOOK_DEPTH_USD = getNumberEnv("MIN_BOOK_DEPTH_USD", 15);
 const MIN_AI_CONFIDENCE = getNumberEnv("MIN_AI_CONFIDENCE", 70);
 const MIN_NET_EDGE_PCT = getNumberEnv("MIN_NET_EDGE_PCT", 4.5);
-export const STRATEGY_VERSION = getEnv("STRATEGY_VERSION", "v4.0.0-btc-swing");
-export const ALLOWED_TRADING_CATEGORIES = ["CRYPTO"];
+export const STRATEGY_VERSION = getEnv("STRATEGY_VERSION", "v5.0.0-multi-alpha");
+export const ALLOWED_TRADING_CATEGORIES = ["POLITICS", "FINANCE", "SPORTS", "SCIENCE", "OTHER"];
 const CRITICAL_LOOP_LOCK_TTL_SECONDS = Math.max(30, Math.floor(getNumberEnv("CRITICAL_LOOP_LOCK_TTL_SECONDS", 180)));
 const DB_READINESS_TTL_MS = Math.max(30_000, Math.floor(getNumberEnv("DB_READINESS_TTL_MS", 300_000)));
 
@@ -1048,12 +1073,16 @@ function parseTokenIds(m = {}) {
 
   return { yesTokenId: null, noTokenId: null };
 }
-function detectCategory(q = "") {
+export function detectCategory(q = "") {
   const t = String(q || "").toLowerCase();
-  if (/\b(vs\.?|handicap|esports|hle|g2|t1|gen\.g|fnatic|nba|nfl|mlb|nhl|ufc|fifa|uefa|premier league|la liga|serie a|bundesliga|champions league|lakers|warriors|knicks|76ers|celtics|tennis|atp|wta|grand slam|guangzhou open|badosa|dart|formula 1|f1|boxing|playoffs|super bowl|world cup)\b/i.test(t)) return "SPORTS";
-  if (/\b(bitcoin|btc|ethereum|eth|solana|sol|xrp|doge|dogecoin|crypto|token|defi|nft|blockchain|hyperliquid|binance|coinbase|airdrop|fdv|memecoin|altcoin|tether|usdc)\b/i.test(t)) return "CRYPTO";
-  if (/\b(election|president|congress|senate|house of representatives|governor|mayor|vote|party|democrat|republican|gop|biden|trump|harris|vance|newsom|minister|parliament|ceasefire|ukraine|russia|israel|iran|gaza|hamas|hezbollah|china|taiwan|tariff|sanction|nato|supreme court|politic)\b/i.test(t)) return "POLITICS";
-  if (/\b(fed|fomc|interest rate|rate cut|rate hike|cpi|gdp|inflation|recession|s&p|nasdaq|dow jones|earnings|ipo|bond|treasury|yield|oil|wti|brent|gold|silver|dollar|forex|unemployment|payroll)\b/i.test(t)) return "FINANCE";
+  if (isExcludedCryptoMarket(t)) return "CRYPTO";
+  if (
+    /\b(vs\.?|handicap|esports|hle|g2|t1|gen\.g|fnatic|nba|nfl|mlb|nhl|ufc|mma|fifa|uefa|premier league|epl|la liga|laliga|serie a|bundesliga|ligue 1|mls|libertadores|champions league|europa league|real madrid|barcelona|atletico madrid|arsenal|chelsea|liverpool|manchester city|man city|manchester united|man utd|tottenham|aston villa|newcastle|juventus|inter milan|ac milan|napoli|bayern munich|borussia dortmund|dortmund|bayer leverkusen|psg|paris saint-germain|inter miami|lakers|warriors|knicks|76ers|celtics|bucks|nuggets|chiefs|eagles|bills|ravens|49ers|tennis|atp|wta|grand slam|formula 1|f1|boxing|playoffs|super bowl|world cup|end in a draw|\bfc\b|\bcf\b)\b/i.test(t)
+  ) {
+    return "SPORTS";
+  }
+  if (/\b(election|president|congress|senate|house of representatives|governor|mayor|vote|party|democrat|republican|gop|biden|trump|harris|vance|newsom|minister|parliament|ceasefire|ukraine|russia|israel|iran|gaza|hamas|hezbollah|china|taiwan|tariff|sanction|nato|supreme court|politic|united nations|eu\b|european union|regime|treaty|embassy|military|strike|invasion)\b/i.test(t)) return "POLITICS";
+  if (/\b(fed|fomc|interest rate|rate cut|rate hike|cpi|gdp|inflation|recession|s&p|nasdaq|dow jones|earnings|ipo|bond|treasury|yield|oil|wti|brent|gold|silver|dollar|forex|unemployment|payroll|central bank|ecb|boj)\b/i.test(t)) return "FINANCE";
   if (/\b(ai|openai|gpt|chatgpt|claude|anthropic|gemini|deepseek|llama|llm|agi|nasa|spacex|starship|fda|vaccine|clinical trial|fusion|quantum|semiconductor|nvidia|apple|microsoft|tesla)\b/i.test(t)) return "SCIENCE";
   if (/\b(oscar|grammy|emmy|golden globe|box office|movie|film|netflix|disney|spotify|taylor swift|drake|beyonce|gta|album|billboard|celebrity)\b/i.test(t)) return "ENTERTAINMENT";
   return "OTHER";
@@ -1102,12 +1131,15 @@ function computeTradeEconomics(trade) {
   const shares       = Math.max(0, asNumber(trade.shares, 0));
   const entryPrice   = Math.max(0.001, asNumber(trade.entryPrice, 0.5));
   const cost         = Math.max(0, asNumber(trade.cost, shares * entryPrice));
-  const currentPrice = Math.max(0.001, asNumber(trade.currentPrice ?? trade.closePrice ?? trade.entryPrice, entryPrice));
+  const currentPrice = Math.max(0.0, asNumber(trade.currentPrice ?? trade.closePrice ?? trade.entryPrice, entryPrice));
   const isClosed     = trade.status === "CLOSED";
   const feeRateBps   = Math.max(0, asNumber(trade.feeRateBps, 0));
+  const isV5Trade    = isV5StrategyVersion(trade.strategyVersion);
+  const isOfficialResolutionClose =
+    trade.closeReason === "MARKET_RESOLVED_WIN" || trade.closeReason === "MARKET_RESOLVED_LOSS";
 
-  // 1. Entry Fee (v3.1.0 Maker-First): entradas Limit pasivas pagan 0% fee CLOB ($0.004 gas); si el trade persistió entryFeeUsd explícito, se respeta
-  const isMakerEntry = trade.executionStyle === "MAKER_LIMIT" || (!isRealTradingEnabled() && asNumber(trade.entryFeeUsd, -1) === 0.004);
+  // 1. Entry Fee: en v5.0.0 la simulación es 1:1 con OrderType.FAK real (cobra el feeRateBps real del token; si feeRateBps === 0 solo cobra gas $0.004)
+  const isMakerEntry = trade.executionStyle === "MAKER_LIMIT" || (!isV5Trade && !isRealTradingEnabled() && asNumber(trade.entryFeeUsd, -1) === 0.004);
   const entryFeeUsd = asNumber(trade.entryFeeUsd, -1) >= 0
     ? asNumber(trade.entryFeeUsd, 0)
     : (isMakerEntry
@@ -1116,30 +1148,33 @@ function computeTradeEconomics(trade) {
             shares: shares > 0 ? shares : (cost / entryPrice),
             price: entryPrice,
             feeRateBps,
-            minSimRate: 0.0035,
+            minSimRate: isV5Trade ? 0 : 0.0035,
             gasUsd: 0.004,
           }));
 
-  // 2. Exit Fee: En TAKE_PROFIT / TIME_DECAY_PROFIT_HARVEST (orden Limit Maker pasiva) el fee CLOB es 0% ($0.004 gas).
-  // En STOP_LOSS / THESIS_INVALIDATED / cierres Taker al bid se aplica la fórmula cuadrática oficial de Polymarket CLOB.
+  // 2. Exit Fee:
+  // - Resolución oficial del mercado (MARKET_RESOLVED_WIN / LOSS): $0.00 comisión CLOB.
+  // - Cierre en CLOB: aplica la fórmula cuadrática oficial del token (minSimRate=0 en v5 para respetar mercados 0% fee).
   const exitPx          = isClosed ? asNumber(trade.closePrice ?? trade.currentPrice, currentPrice) : currentPrice;
   const isPassiveMakerExit = trade.closeReason === "TAKE_PROFIT" || trade.closeReason === "TIME_DECAY_PROFIT_HARVEST";
   const isEmergencyStop = trade.closeReason === "STOP_LOSS" || trade.closeReason === "THESIS_INVALIDATED";
-  const exitFeeRate     = isEmergencyStop ? 0.0050 : 0.0035;
+  const exitFeeRate     = isV5Trade ? 0 : (isEmergencyStop ? 0.0050 : 0.0035);
 
   const exitFeeUsd = isClosed
-    ? (asNumber(trade.exitFeeUsd, -1) >= 0
-        ? asNumber(trade.exitFeeUsd, 0)
-        : (isPassiveMakerExit
-            ? 0.004
-            : computePolymarketTakerFeeUsd({
-                shares,
-                price: exitPx,
-                feeRateBps,
-                minSimRate: exitFeeRate,
-                gasUsd: 0.004,
-              })))
-    : 0.004;
+    ? (isOfficialResolutionClose
+        ? 0
+        : (asNumber(trade.exitFeeUsd, -1) >= 0
+            ? asNumber(trade.exitFeeUsd, 0)
+            : (!isV5Trade && isPassiveMakerExit
+                ? 0.004
+                : computePolymarketTakerFeeUsd({
+                    shares,
+                    price: Math.max(0.01, Math.min(0.99, exitPx || 0.5)),
+                    feeRateBps,
+                    minSimRate: exitFeeRate,
+                    gasUsd: 0.004,
+                  }))))
+    : 0;
 
   const totalFrictionUsd = Number((entryFeeUsd + (isClosed ? exitFeeUsd : 0)).toFixed(3));
 
@@ -1533,12 +1568,10 @@ async function fetchAllMarkets(onProgress) {
 
 // ── SCORING PRELIMINAR CUANTITATIVO ──
 export function preliminaryScore(m, prevSnapshot) {
-  // 0. ESTRATEGIA v3.0.0-crypto-oracle (Fase 0 y Fase 3A):
-  // Bloquear categorías sin ventaja cuantitativa (POLITICS, SPORTS, ENTERTAINMENT, OTHER, etc.)
-  // y restringir únicamente a mercados CRYPTO con precio objetivo explícito ($ target) verificable en oráculo Spot Kraken.
+  // 0. ESTRATEGIA v5.0.0-multi-alpha (CERO CRIPTO — Deportes Pre-Match No-Vig + Geopolítica/Macro/Política Ciega):
   const cat = m._cat || detectCategory(m.question || "");
-  if (!ALLOWED_TRADING_CATEGORIES.includes(cat) || !isCryptoTargetPriceMarket(m.question || "")) {
-    return { score: 0, signals: [], skip: true, skipReason: "NON_CRYPTO_TARGET_MARKET" };
+  if (!ALLOWED_TRADING_CATEGORIES.includes(cat) || isExcludedCryptoMarket(m.question || "", m.description || "")) {
+    return { score: 0, signals: [], skip: true, skipReason: "EXCLUDED_CRYPTO_OR_CATEGORY_V5" };
   }
 
   // 1. Validar que el mercado tenga Order Book activo en CLOB
@@ -1576,29 +1609,35 @@ export function preliminaryScore(m, prevSnapshot) {
   if (liq < botState.config.minLiq) return { score: 0, signals: [], skip: true };
   if (vol24 < 500) return { score: 0, signals: [], skip: true }; // Evitar mercados muertos sin flujo diario
 
-  // 4. Filtro estricto de horizonte temporal Fase 3A (entre 18 horas y 7.5 días):
-  // Usa primero m.endDate (ISO con hora exacta) antes que m.endDateIso (solo fecha) y bloquea mercados del mismo día (< 0.75d = 18h)
-  // donde la gamma intradía y las mechas cortas barren posiciones.
+  // 4. Filtro de horizonte temporal v5.0.0:
+  // - SPORTS Pre-Match: entre 2.0 horas (0.0833d) y 7.0 días (bloquea estrictamente partidos en vivo / in-play por latencia).
+  // - POLITICS / FINANCE / SCIENCE / OTHER: entre 18 horas (0.75d) y 45 días (evita tanto mechas de horas como capital bloqueado 1 año).
   let daysLeft = null;
   if (m.endDate || m.endDateIso) {
     const closes = new Date(m.endDate || m.endDateIso);
     daysLeft = (closes - Date.now()) / 86400000;
-    if (!Number.isFinite(daysLeft) || daysLeft < 0.75) {
-      // Menos de 18 horas o ya expirado: evitar mercados del mismo día con gamma extrema y Taker fee cuadrático alto
-      return { score: 0, signals: [], skip: true };
-    }
-    if (daysLeft > Math.min(7.5, MAX_MARKET_DAYS)) {
-      // Bloquear mercados a >7.5 días (universo Fase 3A: 1 a 7 días)
+    const minDays = cat === "SPORTS" ? (2.0 / 24.0) : 0.75;
+    const maxDays = cat === "SPORTS" ? 7.0 : Math.max(45.0, MAX_MARKET_DAYS);
+    if (!Number.isFinite(daysLeft) || daysLeft < minDays || daysLeft > maxDays) {
       return { score: 0, signals: [], skip: true };
     }
 
-    if (daysLeft <= 2) { signals.push("CATALYST_48H"); score += 32; }
-    else if (daysLeft <= 7) { signals.push("CATALYST_7D"); score += 26; }
-    else if (daysLeft <= 15) { signals.push("CATALYST_15D"); score += 18; }
-    else { score += 8; }
+    if (cat === "SPORTS" && daysLeft <= 2.5) { signals.push("PREMATCH_WINDOW"); score += 30; }
+    else if (daysLeft <= 3) { signals.push("CATALYST_72H"); score += 26; }
+    else if (daysLeft <= 14) { signals.push("CATALYST_14D"); score += 24; }
+    else if (daysLeft <= 30) { signals.push("SWING_30D"); score += 18; }
+    else { score += 12; }
   } else {
     // Si no tiene fecha de cierre clara, no podemos modelar rotación de capital
     return { score: 0, signals: [], skip: true };
+  }
+
+  if (cat === "POLITICS" || cat === "FINANCE") {
+    signals.push("LOW_FEE_MACRO_GEO");
+    score += 14;
+  } else if (cat === "SPORTS" && inferSportLeagueFromQuestion(m.question || "", m.description || "")) {
+    signals.push("SUPPORTED_SPORT_LEAGUE");
+    score += 14;
   }
 
   // 5. Penalizar libros rotos (cuando sum != 1 en Gamma suele ser spread gigante, NO arbitraje)
@@ -1712,11 +1751,11 @@ async function selectOrderBookVerifiedCandidates(scoredMarkets, targetCount) {
     if (cooldownCheck.blocked) continue;
 
     const condId = m.conditionId || m.condition_id || null;
-    const [yesBook, noBook, tradeFlow, cryptoQuant] = await Promise.all([
+    const cat = m._cat || detectCategory(m.question || "");
+    const [yesBook, noBook, tradeFlow] = await Promise.all([
       pre.yesTokenId ? getOrderBookSnapshot(pre.yesTokenId) : Promise.resolve({ isValid: false, reason: 'NO_YES_TOKEN' }),
       pre.noTokenId ? getOrderBookSnapshot(pre.noTokenId) : Promise.resolve({ isValid: false, reason: 'NO_NO_TOKEN' }),
       condId ? getMarketTradeFlow(condId) : Promise.resolve(null),
-      getCryptoSpotContext(m.question, pre.daysLeft),
     ]);
 
     const yesTradable = isSideMicrostructureTradable(yesBook);
@@ -1732,18 +1771,28 @@ async function selectOrderBookVerifiedCandidates(scoredMarkets, targetCount) {
     pre.tradeFlow = tradeFlow;
     pre.yesTradable = yesTradable;
     pre.noTradable = noTradable;
-    pre.cryptoQuant = cryptoQuant;
+    pre.cryptoQuant = null;
 
-    // Pre-evaluar la ventaja matemática real del Oráculo Cripto contra el BestAsk ejecutable del CLOB (y guardián de régimen v3.2.0)
-    // para que Groq analice SIEMPRE los mercados con mayor ventaja real (>= +4.0¢) y sin violación de barrera/régimen.
-    let oracleGrossEdge = -1;
-    if (cryptoQuant && Number.isFinite(cryptoQuant.mathYesProb)) {
-      const mathYes = cryptoQuant.mathYesProb;
-      const yesAllowed = !evaluateCryptoBarrierRegimeVeto(cryptoQuant, "YES").vetoed;
-      const noAllowed = !evaluateCryptoBarrierRegimeVeto(cryptoQuant, "NO").vetoed;
-      const yesEdge = (yesTradable && yesBook?.isValid && yesAllowed) ? (mathYes - yesBook.bestAsk) : -1;
-      const noEdge = (noTradable && noBook?.isValid && noAllowed) ? ((1 - mathYes) - noBook.bestAsk) : -1;
+    let oracleGrossEdge = 0;
+    let feePriorityBonus = 0;
+
+    if (cat === "SPORTS") {
+      const sportsMatch = await evaluateSportsMarket({ market: m, prelim: pre });
+      pre.sportsOracle = sportsMatch;
+      if (!sportsMatch.matched) {
+        // En deportes exigimos cuota externa real pre-match verificada; si no existe, descartamos sin ocupar cupo de análisis
+        continue;
+      }
+      const yesEdge = (yesTradable && yesBook?.isValid) ? (sportsMatch.mathYesProb - yesBook.bestAsk) : -1;
+      const noEdge = (noTradable && noBook?.isValid) ? (sportsMatch.mathNoProb - noBook.bestAsk) : -1;
       oracleGrossEdge = Math.max(yesEdge, noEdge);
+    } else {
+      const minFeeBps = Math.min(
+        yesTradable ? asNumber(yesBook?.feeRateBps, 0) : 9999,
+        noTradable ? asNumber(noBook?.feeRateBps, 0) : 9999
+      );
+      if (minFeeBps === 0) feePriorityBonus = 0.45;
+      else if (minFeeBps <= 100) feePriorityBonus = 0.25;
     }
     pre.oracleGrossEdge = Number(oracleGrossEdge.toFixed(4));
 
@@ -1763,7 +1812,8 @@ async function selectOrderBookVerifiedCandidates(scoredMarkets, targetCount) {
       }
     }
 
-    if (tradeFlow && (tradeFlow.whaleYesCount > 0 || tradeFlow.whaleNoCount > 0)) {
+    const hasWhales = Boolean(tradeFlow && (tradeFlow.whaleYesCount > 0 || tradeFlow.whaleNoCount > 0));
+    if (hasWhales) {
       if (!pre.signals.includes("WHALE_ACTIVITY")) {
         pre.signals.push("WHALE_ACTIVITY");
         pre.score += 10;
@@ -1772,14 +1822,15 @@ async function selectOrderBookVerifiedCandidates(scoredMarkets, targetCount) {
 
     if (marketKey) seenMarkets.add(marketKey);
 
-    // v3.1.0: puntuación combinada que prioriza los candidatos que SÍ superan el umbral del Oráculo (>= +4.0¢) + huella microestructural
     const microAlpha = computePreGroqAlphaScore({
       yesBook: yesTradable ? yesBook : null,
       noBook: noTradable ? noBook : null,
       tradeFlow,
       liquidity: asNumber(m.liquidityNum ?? m.liquidity ?? pre.liq, 0),
     });
-    const oracleBonus = oracleGrossEdge >= 0.04 ? (1.0 + oracleGrossEdge * 4.0) : (oracleGrossEdge * 2.0);
+    const oracleBonus = cat === "SPORTS"
+      ? (oracleGrossEdge >= 0.045 ? (1.2 + oracleGrossEdge * 4.0) : (oracleGrossEdge * 2.0))
+      : (feePriorityBonus + (hasWhales ? 0.30 : 0));
     pre.alphaScore = Number((microAlpha + oracleBonus).toFixed(4));
     verified.push({ m, pre });
   }
@@ -3030,8 +3081,304 @@ function computeQuantPositionSize(maxAllowedAmount, analysis, sideBook) {
   return roundMoney(sized);
 }
 
-// ── IA PROFUNDA CUANTITATIVA (Groq + Google News RSS + Tavily + CLOB Flow + Crypto Spot Oracle + Bayesian Calibration) ──
+// ── MOTOR MULTI-ALPHA v5.0.0 (Motor 1: Deportes Sharp No-Vig | Motor 2: Superforecaster Ciego Anti-Anclaje) ──
 export async function deepAnalyze(m, prelim) {
+  const cat = m._cat || detectCategory(m.question || "");
+  const marketId = m.id || m.conditionId;
+  const refTradeUsdc = Math.max(
+    1.0,
+    (asNumber(botState.config?.minTradeUsdc, 1.0) + asNumber(botState.config?.maxTradeUsdc, 1.0)) / 2
+  );
+  const defaultFeeBps = Math.max(
+    asNumber(m.takerBaseFee, 0),
+    asNumber(prelim?.yesBook?.feeRateBps, 0),
+    asNumber(prelim?.noBook?.feeRateBps, 0)
+  );
+
+  // 0. Bloqueo duro 100% anti-cripto en v5.0.0
+  if (cat === "CRYPTO" || isExcludedCryptoMarket(m.question || "", m.description || "")) {
+    return {
+      action: "SKIP",
+      raw_action: "SKIP",
+      considered_side: null,
+      skip_reason: "VETO_CRYPTO_EXCLUDED_V5 (Criptomonedas desactivadas al 100% en v5.0.0)",
+      confidence: 0,
+      edge_pct: 0,
+      score: 0,
+      risk: "LOW",
+      signal_types: [],
+      news_found: "",
+      news_source: "none",
+      reasoning: "[V5 CRYPTO BLOCK] Mercado cripto excluido por política estratégica.",
+      fee_rate_bps: defaultFeeBps,
+      strategy_version: STRATEGY_VERSION,
+    };
+  }
+
+  // ── RAMA 1: MOTOR DEPORTIVO SHARP / CONSENSUS NO-VIG (0 llamadas LLM, 0 datos inventados) ──
+  if (cat === "SPORTS") {
+    const sportsMatch = prelim?.sportsOracle || (await evaluateSportsMarket({ market: m, prelim }));
+    if (!sportsMatch?.matched) {
+      return {
+        action: "SKIP",
+        raw_action: "SKIP",
+        considered_side: null,
+        skip_reason: sportsMatch?.skipReason || "VETO_SPORTS_NO_SHARP_ODDS_MATCH",
+        confidence: 0,
+        edge_pct: 0,
+        score: 0,
+        risk: "LOW",
+        signal_types: [],
+        news_found: "",
+        news_source: "TheOddsAPI",
+        reasoning: `[SPORTS ORACLE SKIP] ${sportsMatch?.skipReason || "Sin cuota externa verificada"}`,
+        fee_rate_bps: defaultFeeBps,
+        strategy_version: STRATEGY_VERSION,
+      };
+    }
+
+    const evalSportsSide = (side) => {
+      const isYes = side === "YES";
+      const tradable = isYes ? prelim?.yesTradable : prelim?.noTradable;
+      const book = isYes ? prelim?.yesBook : prelim?.noBook;
+      if (!tradable || !book?.isValid) return null;
+
+      const fairProb = isYes ? sportsMatch.mathYesProb : sportsMatch.mathNoProb;
+      const walk = (Array.isArray(book.asks) && book.asks.length > 0)
+        ? computeExecutableBookWalk({
+            bids: book.bids || [],
+            asks: book.asks,
+            targetBuyUsdc: refTradeUsdc,
+            targetSellShares: refTradeUsdc / Math.max(0.15, book.bestAsk),
+          })
+        : {
+            bestAsk: book.bestAsk,
+            vwapAsk: book.bestAsk,
+            realBuySlippage: 0,
+            depthWithin1CentUsdc: asNumber(book.askDepthUsd, 0),
+            isBuyFullyExecutable: true,
+            bestBid: book.bestBid,
+          };
+
+      if (!walk.isBuyFullyExecutable) return null;
+      const execAsk = asNumber(walk.vwapAsk, book.bestAsk);
+      if (execAsk < 0.20 || execAsk > 0.80) return null;
+
+      const feeRateBps = Math.max(0, asNumber(book.feeRateBps ?? m.takerBaseFee, 0));
+      const entryFeePerShare = (feeRateBps / 10000) * execAsk * (1 - execAsk);
+      const gasPerShare = 0.004 / Math.max(1, refTradeUsdc / execAsk);
+      const safetyBuffer = 0.005;
+
+      const netEdgePct = (fairProb - execAsk - entryFeePerShare - gasPerShare - safetyBuffer) * 100;
+      const rawEdgePct = (fairProb - execAsk) * 100;
+      const opposingWhales = isYes
+        ? asNumber(prelim?.tradeFlow?.whaleNoCount, 0)
+        : asNumber(prelim?.tradeFlow?.whaleYesCount, 0);
+      const sideWhales = isYes
+        ? asNumber(prelim?.tradeFlow?.whaleYesCount, 0)
+        : asNumber(prelim?.tradeFlow?.whaleNoCount, 0);
+
+      return {
+        side,
+        action: isYes ? "BUY_YES" : "BUY_NO",
+        fairProb,
+        execAsk,
+        bestBid: asNumber(book.bestBid, execAsk - 0.01),
+        spreadPct: asNumber(book.spreadPct, 0),
+        obi: asNumber(book.wObi ?? book.obi, 0),
+        feeRateBps,
+        netEdgePct: Number(netEdgePct.toFixed(2)),
+        rawEdgePct: Number(rawEdgePct.toFixed(2)),
+        opposingWhales,
+        sideWhales,
+        walk,
+      };
+    };
+
+    const sCandidates = [evalSportsSide("YES"), evalSportsSide("NO")]
+      .filter(Boolean)
+      .sort((a, b) => b.netEdgePct - a.netEdgePct);
+
+    if (sCandidates.length === 0) {
+      return {
+        action: "SKIP",
+        raw_action: "SKIP",
+        considered_side: sportsMatch.mathYesProb >= 0.5 ? "YES" : "NO",
+        skip_reason: "VETO_SPORTS_BOOK_OR_BAND (Fuera de [20¢-80¢] o profundidad L2 insuficiente)",
+        confidence: 0,
+        edge_pct: 0,
+        score: 0,
+        risk: "LOW",
+        math_yes_prob: sportsMatch.mathYesProb,
+        fee_rate_bps: defaultFeeBps,
+        strategy_version: STRATEGY_VERSION,
+        reasoning: `[SPORTS ORACLE] ${sportsMatch.summary} -> sin liquidez ejecutable en banda`,
+      };
+    }
+
+    const bestS = sCandidates[0];
+    const minReqEdge = sportsMatch.consensus.sharpCount > 0 ? 4.5 : 6.0;
+    const sVetoes = [];
+    if (bestS.netEdgePct < minReqEdge) {
+      sVetoes.push(`Edge deportivo neto ${bestS.netEdgePct.toFixed(1)}% < ${minReqEdge.toFixed(1)}% mínimo`);
+    }
+    if (bestS.opposingWhales >= 2 && bestS.sideWhales === 0) {
+      sVetoes.push(`VETO_OPPOSING_WHALES (${bestS.opposingWhales} ballenas en contra)`);
+    }
+
+    const confS = Math.min(92, 74 + sportsMatch.consensus.sharpCount * 4 + Math.min(8, sportsMatch.consensus.bookCount));
+    const scoreS = computeSignalScore(prelim?.score || 60, confS, bestS.netEdgePct, 4, 82);
+    const finalActionS = sVetoes.length === 0 ? bestS.action : "SKIP";
+
+    return {
+      action: finalActionS,
+      raw_action: finalActionS,
+      considered_side: bestS.side,
+      skip_reason: sVetoes.length > 0 ? sVetoes.join(" · ") : null,
+      confidence: confS,
+      score: finalActionS === "SKIP" ? 0 : scoreS,
+      risk: "LOW",
+      raw_fair_prob: bestS.fairProb,
+      fair_prob: bestS.fairProb,
+      reachable_fair_prob_24h: bestS.fairProb,
+      fair_value_yes: sportsMatch.mathYesProb,
+      math_yes_prob: sportsMatch.mathYesProb,
+      executable_ask: bestS.execAsk,
+      vwap_ask: bestS.walk.vwapAsk,
+      real_buy_slippage: bestS.walk.realBuySlippage,
+      depth_1c_usd: bestS.walk.depthWithin1CentUsdc,
+      executable_bid: bestS.bestBid,
+      obi: bestS.obi,
+      spread_pct: bestS.spreadPct,
+      raw_edge_pct: bestS.rawEdgePct,
+      edge_pct: bestS.netEdgePct,
+      fee_rate_bps: bestS.feeRateBps,
+      confluence_score: sVetoes.length === 0 ? 4 : 2,
+      signal_types: ["MISPRICING", "ORDERFLOW"],
+      news_found: sportsMatch.summary,
+      news_source: "SharpOddsNoVig",
+      reasoning: `[${STRATEGY_VERSION} | SHARP_SPORTS_ORACLE] ${sportsMatch.summary} | Ask=${(bestS.execAsk * 100).toFixed(1)}¢ | Fee=${bestS.feeRateBps}bps | NetEdge=${bestS.netEdgePct.toFixed(2)}%${sVetoes.length ? ` | Veto: ${sVetoes.join("; ")}` : ""}`,
+      strategy_version: STRATEGY_VERSION,
+      _newsCached: true,
+    };
+  }
+
+  // ── RAMA 2: MOTOR SUPERFORECASTER CIEGO ANTI-ANCLAJE (Geopolítica, Política, Macro, Ciencia) ──
+  const newsBundle = await gatherVerifiedMarketNews({
+    market: m,
+    newsCache: botState.newsCache,
+    tavilyApiKey: TAVILY_API_KEY,
+  });
+
+  if (botState.newsCache[marketId]) {
+    botState.newsCache[marketId].category = cat;
+  }
+
+  const preGate = evaluatePreLlmGate({
+    market: m,
+    prelim,
+    newsBundle,
+  });
+
+  if (preGate.skip) {
+    return {
+      action: "SKIP",
+      raw_action: "SKIP",
+      considered_side: null,
+      skip_reason: preGate.reason,
+      confidence: 0,
+      edge_pct: 0,
+      score: 0,
+      risk: "LOW",
+      signal_types: [],
+      news_found: newsBundle.snippet !== "none" ? newsBundle.snippet : "",
+      news_source: newsBundle.source,
+      reasoning: `[PRE-LLM GATE] ${preGate.reason}`,
+      fee_rate_bps: defaultFeeBps,
+      strategy_version: STRATEGY_VERSION,
+      _newsCached: newsBundle.usedCache,
+    };
+  }
+
+  const messages = buildBlindSuperforecasterMessages({
+    market: m,
+    daysLeft: prelim?.daysLeft,
+    newsContext: newsBundle.context,
+    strategyVersion: STRATEGY_VERSION,
+  });
+
+  const data = await callGroqResilient({
+    model: GROQ_MODEL,
+    messages,
+    temperature: 0.1,
+    max_tokens: 1400,
+    response_format: { type: "json_object" },
+  });
+
+  const txt = data.choices?.[0]?.message?.content || "{}";
+  const clean = txt.replace(/```[\w]*\n?|```/g, "").trim();
+  const jsonMatch = clean.match(/\{[\s\S]*\}/);
+  if (!jsonMatch) throw new Error("No JSON in blind superforecaster response");
+  const llmResult = JSON.parse(jsonMatch[0]);
+
+  const calibFeedback = computeEmpiricalCalibrationFeedback(botState.trades);
+  const verdict = evaluateBlindForecastEdge({
+    llmResult,
+    prelim,
+    market: m,
+    refTradeUsdc,
+    calibrationPsi: calibFeedback.psi,
+  });
+
+  const chosen = verdict.chosen;
+  const computedScore = verdict.action === "SKIP"
+    ? 0
+    : computeSignalScore(prelim?.score || 60, verdict.conf, chosen?.netEdgePct || 0, 4, 80);
+
+  return {
+    action: verdict.action,
+    raw_action: verdict.action,
+    considered_side: verdict.consideredSide,
+    skip_reason: verdict.skipReason,
+    confidence: Math.round(verdict.conf),
+    score: computedScore,
+    risk: verdict.ambiguity === "HIGH" ? "HIGH" : "MEDIUM",
+    base_rate_prob: verdict.baseRate,
+    raw_fair_prob: chosen ? chosen.fairProb : verdict.calibratedYesProb,
+    fair_prob: chosen ? chosen.fairProb : verdict.calibratedYesProb,
+    reachable_fair_prob_24h: chosen ? chosen.fairProb : verdict.calibratedYesProb,
+    fair_value_yes: verdict.calibratedYesProb,
+    math_yes_prob: null,
+    platt_psi: calibFeedback.psi,
+    platt_psi_scope: calibFeedback.scope,
+    executable_ask: chosen ? chosen.execAsk : null,
+    vwap_ask: chosen ? chosen.walk.vwapAsk : null,
+    real_buy_slippage: chosen ? chosen.walk.realBuySlippage : 0,
+    depth_1c_usd: chosen ? chosen.walk.depthWithin1CentUsdc : 0,
+    executable_bid: chosen ? chosen.bestBid : null,
+    obi: chosen ? chosen.obi : 0,
+    tape_imbalance: chosen ? chosen.sideTape : 0,
+    spread_pct: chosen ? chosen.spreadPct : 0,
+    raw_edge_pct: chosen ? chosen.rawEdgePct : 0,
+    edge_pct: chosen ? chosen.netEdgePct : 0,
+    fee_rate_bps: chosen ? chosen.feeRateBps : defaultFeeBps,
+    confluence_score: verdict.action === "SKIP" ? 2 : 4,
+    signal_types: inferSignalTypesFromText(
+      llmResult.news_found || newsBundle.snippet,
+      llmResult.reasoning,
+      chosen ? chosen.netEdgePct : 0
+    ),
+    news_found: (llmResult.news_found && llmResult.news_found !== "none")
+      ? llmResult.news_found
+      : (newsBundle.snippet !== "none" ? newsBundle.snippet : ""),
+    news_source: newsBundle.source,
+    reasoning: `[${STRATEGY_VERSION} | BLIND_SUPERFORECASTER | BaseRate=${(verdict.baseRate * 100).toFixed(0)}% -> BlindYES=${(verdict.calibratedYesProb * 100).toFixed(1)}% | Fee=${chosen ? chosen.feeRateBps : defaultFeeBps}bps${verdict.skipReason ? ` | Veto: ${verdict.skipReason}` : ""}] ${llmResult.reasoning || ""}`.trim(),
+    strategy_version: STRATEGY_VERSION,
+    _newsCached: newsBundle.usedCache,
+  };
+}
+
+export async function legacyDeepAnalyzeCryptoArchive(m, prelim) {
   const { yesP, noP, vol, vol24, liq, daysLeft, change1h, change24h, change7d, yesBook, noBook, tradeFlow, yesTradable, noTradable } = prelim;
   const marketId = m.id || m.conditionId;
   const SIX_HOURS = 6 * 60 * 60 * 1000;
@@ -3836,11 +4183,20 @@ export async function runFullScan() {
               continue;
             }
 
-            // Modelo de Ejecución Maker-First v3.1.0 (Cumplimiento Gate 0: Orden Limit Pasiva con 0% Maker Fee en CLOB + $0.004 Gas Polygon)
-            // En lugar de cruzar el libro como Taker pagando 1000 bps (~5.9% de entrada), entramos con orden Limit al precio límite sin slippage de barrido.
-            const effectiveSimEntry = parseFloat(Math.min(0.98, rawAsk).toFixed(4));
+            // Modelo de Ejecución Honesta 1:1 v5.0.0:
+            // Usa vwapAsk real del libro L2 y descuenta la comisión Taker oficial del token (feeRateBps).
+            // En mercados con feeRateBps === 0 (Geopolítica / Eventos Mundiales), el fee CLOB real es $0.00 (+ $0.004 gas Polygon).
+            const vwapOrRawAsk = asNumber(analysis.vwap_ask, rawAsk);
+            const effectiveSimEntry = parseFloat(Math.min(0.98, Math.max(rawAsk, vwapOrRawAsk)).toFixed(4));
             const feeRateBps = Math.max(asNumber(m.takerBaseFee, 0), asNumber(sideBook?.feeRateBps, 0));
-            const entryFeeUsd = 0.004; // 0% Maker fee en Polymarket CLOB + $0.004 gas Polygon
+            const approxEntryShares = amt / Math.max(0.02, effectiveSimEntry);
+            const entryFeeUsd = computePolymarketTakerFeeUsd({
+              shares: approxEntryShares,
+              price: effectiveSimEntry,
+              feeRateBps,
+              minSimRate: 0,
+              gasUsd: 0.004,
+            });
             const netEntryCapital = Math.max(0.05, amt - entryFeeUsd);
             // CTFExchange trunca shares hacia abajo a 6 decimales
             const simulatedShares = Math.floor((netEntryCapital / effectiveSimEntry) * 1e6) / 1e6;
@@ -3872,6 +4228,13 @@ export async function runFullScan() {
             }
 
             const openedAt = new Date().toISOString();
+            const v5Targets = computeV5ExitTargets({
+              entryPrice: executedEntry,
+              fairProb: analysis.fair_prob,
+              category: m._cat,
+              daysLeft: pre.daysLeft,
+              openedAtIso: openedAt,
+            });
             const baseTrade = {
               id: `T-${uid().toUpperCase()}`,
               signalId: sig.id,
@@ -3910,11 +4273,11 @@ export async function runFullScan() {
               buyOrderId,
               buyOrderStatus,
               buyTxHashes,
-              stopLoss: calcStopLoss(executedEntry, entryBid),
-              takeProfit: calcTakeProfit(executedEntry, analysis.reachable_fair_prob_24h ?? analysis.fair_prob),
+              stopLoss: v5Targets.stopLoss,
+              takeProfit: v5Targets.takeProfit,
               breakEvenArmed: false,
               trailingActive: false,
-              maxHoldAt: calcMaxHoldAt(openedAt),
+              maxHoldAt: v5Targets.maxHoldAt,
             };
             const trade = {
               ...baseTrade,
@@ -3985,8 +4348,9 @@ export async function fastSyncTrades() {
       try {
         for (const trade of openTrades) {
           let livePx = null;
+          const isV5Trade = isV5StrategyVersion(trade.strategyVersion);
 
-          // Cotización dual (v2.6.1): bestBid = precio de GATILLO (SL/BE/Trailing/TP); vwapBid = precio de LIQUIDACIÓN / PnL
+          // Cotización dual (v2.6.1): bestBid = precio de GATILLO; vwapBid = precio de LIQUIDACIÓN / PnL
           let exitVwapBid = null;
           if (trade.tokenId) {
             const exitQuote = await getTokenExitQuote(trade.tokenId, asNumber(trade.shares, 1));
@@ -3994,41 +4358,182 @@ export async function fastSyncTrades() {
             exitVwapBid = exitQuote.vwapBid;
           }
 
-          if ((!Number.isFinite(livePx) || livePx <= 0.001 || livePx >= 0.999) && Number.isFinite(trade.currentPrice)) {
-            livePx = trade.currentPrice;
+          const hasLiveClobBid = Number.isFinite(livePx) && livePx > 0.001 && livePx < 0.999;
+
+          // En v5.0.0 (o si el Order Book ya se vació por cierre del evento), consultamos resolución oficial en Gamma API
+          let resolutionInfo = null;
+          if (isV5Trade || !hasLiveClobBid) {
+            resolutionInfo = await checkOfficialMarketResolution(trade.marketId);
           }
 
-          if (!Number.isFinite(livePx) || livePx <= 0.001 || livePx >= 0.999) {
-            continue;
+          if (!hasLiveClobBid && !resolutionInfo?.resolved) {
+            if (Number.isFinite(trade.currentPrice) && trade.currentPrice > 0.001 && trade.currentPrice < 0.999) {
+              livePx = trade.currentPrice;
+            } else {
+              continue;
+            }
           }
 
           const tradeIdx = botState.trades.findIndex(x => x.id === trade.id);
           if (tradeIdx < 0) continue;
 
-          const prevPx = asNumber(botState.trades[tradeIdx].currentPrice, 0);
-          botState.trades[tradeIdx].currentPrice = livePx;
-          const prevMfe = asNumber(botState.trades[tradeIdx].mfePrice, livePx);
-          const prevMae = asNumber(botState.trades[tradeIdx].maePrice, livePx);
-          botState.trades[tradeIdx].mfePrice = Math.max(prevMfe, livePx);
-          botState.trades[tradeIdx].maePrice = Math.min(prevMae > 0 ? prevMae : livePx, livePx);
-          Object.assign(botState.trades[tradeIdx], computeTradeEconomics(botState.trades[tradeIdx]));
+          if (Number.isFinite(livePx) && livePx > 0.001 && livePx < 0.999) {
+            const prevPx = asNumber(botState.trades[tradeIdx].currentPrice, 0);
+            botState.trades[tradeIdx].currentPrice = livePx;
+            const prevMfe = asNumber(botState.trades[tradeIdx].mfePrice, livePx);
+            const prevMae = asNumber(botState.trades[tradeIdx].maePrice, livePx);
+            botState.trades[tradeIdx].mfePrice = Math.max(prevMfe, livePx);
+            botState.trades[tradeIdx].maePrice = Math.min(prevMae > 0 ? prevMae : livePx, livePx);
+            Object.assign(botState.trades[tradeIdx], computeTradeEconomics(botState.trades[tradeIdx]));
 
-          // Persist mark-to-market price updates + MFE/MAE excursions when price moves by >= 0.3 cents
-          if (Math.abs(livePx - prevPx) >= 0.003) {
-            await updateTradeSafe(
-              trade.id,
-              {
-                current_price: livePx,
-                mfe_price: botState.trades[tradeIdx].mfePrice,
-                mae_price: botState.trades[tradeIdx].maePrice,
-              },
-              { current_price: livePx }
-            );
+            if (Math.abs(livePx - prevPx) >= 0.003) {
+              await updateTradeSafe(
+                trade.id,
+                {
+                  current_price: livePx,
+                  mfe_price: botState.trades[tradeIdx].mfePrice,
+                  mae_price: botState.trades[tradeIdx].maePrice,
+                },
+                { current_price: livePx }
+              );
+            }
           }
 
           const openTrade = botState.trades[tradeIdx];
           const entryPrice = asNumber(openTrade.entryPrice, 0.5);
           const shares     = Math.max(0.000001, asNumber(openTrade.shares, 1));
+
+          // ── RAMA DE SALIDA Y LIQUIDACIÓN v5.0.0 (Sin scalping, sin TP(tau), con Resolución Oficial Gamma y Cosecha >= 96.5¢) ──
+          if (isV5Trade || resolutionInfo?.resolved) {
+            const v5Exit = evaluateV5OpenTradeExit({
+              trade: openTrade,
+              liveBid: livePx,
+              resolutionInfo,
+            });
+
+            if (!v5Exit.shouldClose) {
+              Object.assign(botState.trades[tradeIdx], computeTradeEconomics(botState.trades[tradeIdx]));
+              continue;
+            }
+
+            const closeReason = v5Exit.closeReason;
+            const closeTs = new Date().toISOString();
+            let pnl = 0;
+            let returned = 0;
+            let closePrice = v5Exit.isOfficialResolution ? v5Exit.settlementPrice : livePx;
+            let sellOrderId = null;
+            let sellOrderStatus = v5Exit.isOfficialResolution ? "RESOLVED_ON_GAMMA" : null;
+            let sellTxHashes = null;
+
+            const shouldRealSell =
+              !v5Exit.isOfficialResolution &&
+              isRealTradingEnabled() &&
+              openTrade.executionMode === "REAL" &&
+              Boolean(openTrade.tokenId);
+
+            if (v5Exit.isOfficialResolution) {
+              // Liquidación por resolución oficial del evento: cada share ganadora paga $1.00 con $0.00 comisión CLOB
+              const exitFeeUsd = 0;
+              returned = roundMoney(asNumber(openTrade.shares, 0) * closePrice);
+              pnl = roundMoney(returned - asNumber(openTrade.cost, 0));
+              botState.trades[tradeIdx].exitFeeUsd = exitFeeUsd;
+              botState.trades[tradeIdx].closePrice = closePrice;
+              botState.trades[tradeIdx].frictionDeducted = true;
+              if (openTrade.executionMode !== "REAL") {
+                botState.capital = roundMoney(botState.capital + returned);
+                hydrateCapitalFromLocalState();
+              }
+            } else if (shouldRealSell) {
+              try {
+                const originalShares = asNumber(openTrade.shares, 0);
+                const originalCost = asNumber(openTrade.cost, 0);
+                const safeFakLimitPrice = parseFloat(
+                  Math.max(0.01, Math.min(livePx - 0.02, livePx * 0.96)).toFixed(4)
+                );
+                const sell = await executeSellOrder({
+                  tokenId: openTrade.tokenId,
+                  shares: originalShares,
+                  expectedPrice: livePx,
+                  minAcceptablePrice: safeFakLimitPrice,
+                });
+                sellOrderId = sell.orderId;
+                sellOrderStatus = sell.orderStatus || "matched";
+                sellTxHashes = JSON.stringify(sell.txHashes || []);
+                closePrice = sell.exitPrice || livePx;
+                const soldShares = Math.min(originalShares, asNumber(sell.soldShares, 0));
+                returned = roundMoney(sell.proceedsUsdc || (soldShares * closePrice));
+                const realizedCost = originalShares > 0
+                  ? roundMoney(originalCost * (soldShares / originalShares))
+                  : 0;
+                pnl = roundMoney(returned - realizedCost);
+                await refreshWalletSnapshot(true);
+              } catch (sellErr) {
+                addLog(`❌ [V5 SELL REAL] Error cerrando ${openTrade.id}: ${sellErr.message}`, "ERROR");
+                continue;
+              }
+            } else {
+              const execBid = (Number.isFinite(exitVwapBid) && exitVwapBid > 0.001)
+                ? Math.min(exitVwapBid, livePx)
+                : livePx;
+              closePrice = parseFloat(Math.max(0.005, execBid).toFixed(4));
+              const grossProceeds = asNumber(openTrade.shares, 0) * closePrice;
+              const exitFeeUsd = computePolymarketTakerFeeUsd({
+                shares: asNumber(openTrade.shares, 0),
+                price: closePrice,
+                feeRateBps: asNumber(openTrade.feeRateBps, 0),
+                minSimRate: 0,
+                gasUsd: 0.004,
+              });
+              returned = roundMoney(Math.max(0, grossProceeds - exitFeeUsd));
+              pnl = roundMoney(returned - asNumber(openTrade.cost, 0));
+              botState.trades[tradeIdx].exitFeeUsd = exitFeeUsd;
+              botState.trades[tradeIdx].closePrice = closePrice;
+              botState.trades[tradeIdx].frictionDeducted = true;
+              botState.capital = roundMoney(botState.capital + returned);
+              hydrateCapitalFromLocalState();
+            }
+
+            const cumulativeClosedPnl = roundMoney(asNumber(openTrade.pnl, 0) + pnl);
+            botState.trades[tradeIdx].status = "CLOSED";
+            botState.trades[tradeIdx].closedAt = closeTs;
+            botState.trades[tradeIdx].currentPrice = closePrice;
+            botState.trades[tradeIdx].pnl = cumulativeClosedPnl;
+            botState.trades[tradeIdx].closeReason = closeReason;
+            botState.trades[tradeIdx].sellOrderId = sellOrderId;
+            botState.trades[tradeIdx].sellOrderStatus = sellOrderStatus;
+            botState.trades[tradeIdx].sellTxHashes = sellTxHashes;
+            Object.assign(botState.trades[tradeIdx], computeTradeEconomics(botState.trades[tradeIdx]));
+            botState.dailyPnl = roundMoney(botState.dailyPnl + pnl);
+
+            addLog(
+              `🏁 [V5 EXIT] Cierre ${openTrade.id} (${closeReason}) @ ${fmtPct(closePrice)} | P&L: ${cumulativeClosedPnl >= 0 ? "+" : ""}$${cumulativeClosedPnl.toFixed(2)}`,
+              cumulativeClosedPnl >= 0 ? "WIN" : "LOSS"
+            );
+
+            await updateTradeSafe(
+              openTrade.id,
+              {
+                status: "CLOSED",
+                current_price: closePrice,
+                pnl: cumulativeClosedPnl,
+                close_reason: closeReason,
+                closed_at: closeTs,
+                sell_order_id: sellOrderId,
+                sell_order_status: sellOrderStatus,
+                sell_tx_hashes: sellTxHashes,
+                mfe_price: botState.trades[tradeIdx].mfePrice,
+                mae_price: botState.trades[tradeIdx].maePrice,
+                exit_fee_usd: botState.trades[tradeIdx].exitFeeUsd ?? null,
+                strategy_version: botState.trades[tradeIdx].strategyVersion || STRATEGY_VERSION,
+              },
+              {
+                status: "CLOSED",
+                current_price: closePrice,
+                pnl: cumulativeClosedPnl,
+              }
+            );
+            continue;
+          }
 
           // ─── Parámetros de Volatilidad Binaria Simétrica σ_bin = sqrt(p*(1-p)) ─
           // Reemplaza la distorsión de entryPrice * 1.08 que asfixiaba precios altos
@@ -4540,13 +5045,17 @@ export function computeQuantMetrics() {
 
   const byExitReason = {
     TAKE_PROFIT: { count: 0, pnl: 0 },
+    MARKET_RESOLVED: { count: 0, pnl: 0 },
     TRAILING_PROTECTED: { count: 0, pnl: 0 },
     STOP_LOSS: { count: 0, pnl: 0 },
     MAX_HOLD: { count: 0, pnl: 0 },
   };
   for (const t of validClosed) {
     const p = asNumber(t.pnl, 0);
-    if (t.closeReason === "TAKE_PROFIT") {
+    if (t.closeReason === "MARKET_RESOLVED_WIN" || t.closeReason === "MARKET_RESOLVED_LOSS" || t.closeReason === "NEAR_RESOLUTION_HARVEST") {
+      byExitReason.MARKET_RESOLVED.count++;
+      byExitReason.MARKET_RESOLVED.pnl = roundMoney(byExitReason.MARKET_RESOLVED.pnl + p);
+    } else if (t.closeReason === "TAKE_PROFIT") {
       byExitReason.TAKE_PROFIT.count++;
       byExitReason.TAKE_PROFIT.pnl = roundMoney(byExitReason.TAKE_PROFIT.pnl + p);
     } else if (t.closeReason === "TRAILING_STOP" || t.closeReason === "BREAK_EVEN" || t.breakEvenArmed || p >= 0) {
@@ -4633,6 +5142,8 @@ export function computeQuantMetrics() {
       : (gateFailedAbandon ? "FAILED_ABANDON_STRATEGY" : "COLLECTING_PAPER_SAMPLE"),
   };
 
+  const brierCalibration = computeBrierCalibrationStats(validClosed);
+
   return {
     totalClosed: validClosed.length,
     decidedCount,
@@ -4655,6 +5166,7 @@ export function computeQuantMetrics() {
     healthScore,
     strategyVersion: STRATEGY_VERSION,
     v3Gate,
+    brierCalibration,
     byCategory,
     byStrategyVersion,
     byExitReason,
