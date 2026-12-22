@@ -36,22 +36,24 @@ export function computeV5ExitTargets({
   const cat = String(category || "").toUpperCase();
   const isSports = cat === "SPORTS";
 
-  // Take-Profit de convergencia amplia (mínimo +14¢ sobre entrada, tope 96.5¢ para cosecha limpia en CLOB)
+  // Take-Profit de convergencia amplia (mínimo +16¢ en noticias / +14¢ en deportes, tope 96.5¢)
   let takeProfit;
   if (isSports) {
     const sportsRef = Number.isFinite(Number(fairProb)) ? Number(fairProb) + 0.02 : ep + 0.16;
     takeProfit = Math.min(0.965, Math.max(ep + 0.14, sportsRef));
   } else {
     const newsRef = Number.isFinite(Number(fairProb)) ? Number(fairProb) - 0.01 : ep + 0.16;
-    takeProfit = Math.min(0.965, Math.max(ep + 0.14, newsRef));
+    takeProfit = Math.min(0.965, Math.max(ep + 0.16, newsRef));
   }
 
-  // Stop-Loss:
-  // - SPORTS Pre-Match: 0 (desactivado — las apuestas +EV pre-partido no deben regalarse en mechas a mitad del juego).
-  // - NEWS / POLITICS / MACRO: piso catastrófico de -28¢ (evita barridas de ruido, protege ante colapso total de tesis).
+  // Stop-Loss (v5.1.0 — evita pérdidas del 83%-96% del ticket vistas en v5.0.0):
+  // - SPORTS Pre-Match: 0 (desactivado — las apuestas +EV pre-partido resuelven al final del juego).
+  // - NEWS / POLITICS / FINANCE: acotado al menor entre 16¢ de caída o 35% del valor del ticket
+  //   (ej. entry 0.40 -> drop 0.14 -> SL 0.26, máx pérdida ~35% en vez de 70%-96%).
+  const maxNewsSlDrop = Math.min(0.16, ep * 0.35);
   const stopLoss = isSports
     ? 0
-    : Number(Math.max(0.03, ep - 0.28).toFixed(4));
+    : Number(Math.max(0.05, ep - maxNewsSlDrop).toFixed(4));
 
   // Horizonte máximo: hasta 3 días después de la fecha estimada del evento (mínimo 72h, máximo 48 días)
   const dLeft = Number.isFinite(Number(daysLeft)) && Number(daysLeft) > 0 ? Number(daysLeft) : 7;

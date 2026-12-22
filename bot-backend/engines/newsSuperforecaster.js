@@ -1,34 +1,122 @@
 import { computeExecutableBookWalk } from "../polymarketClient.js";
+import {
+  DEFAULT_MAX_NEWS_FEE_RATE_BPS,
+  getJunkMarketReason,
+  getMaxNewsFeeRateBps,
+  isExcludedCryptoMarket,
+} from "./marketFilters.js";
+export { isExcludedCryptoMarket };
 
 /**
- * MOTOR 2 (v5.0.0-multi-alpha): BLIND ANTI-ANCHORING NEWS SUPERFORECASTER
+ * MOTOR 2 (v5.1.0-multi-alpha): BLIND ANTI-ANCHORING NEWS SUPERFORECASTER
  *
- * Principios de ingeniería:
- * 1. Exclusión 100% determinista de Cripto (BTC, ETH, SOL, tokens, DeFi, FDV, airdrops).
- * 2. Ingesta multi-fuente real: Google News RSS + GDELT DOC 2.0 API (gratis, global) + Tavily (caché 6h).
- * 3. Pronóstico CIEGO (Anti-Anchoring): el LLM JAMÁS recibe precios del mercado, bestBid/bestAsk
- *    ni porcentajes de cambio de precio. Estima la probabilidad exclusivamente desde tasas base
- *    históricas (Tetlock Reference Class), reglas literales de resolución y noticias verificadas.
- * 4. Explotación del Sesgo de Optimismo Retail + Microestructura:
- *    - Prioriza mercados con feeRateBps <= 100 (Geopolítica 0% fee, Política/Macro 1% fee).
- *    - Umbral asimétrico: exige mayor evidencia y ventaja para BUY_YES (>= 7.5% neto + catalizador confirmado)
- *      que para BUY_NO (>= 5.5% neto, o >= 4.8% en mercados 0% fee con flujo de ballenas a favor).
- *    - Bloquea entradas contra flujo institucional/ballenas en el libro L2.
+ * Cambios estructurales v5.1.0 tras auditoría real (Dic 20-22):
+ * 1. Lista negra dura (clima, conteo de tweets, GPU rental, farándula, modelos IA, deportes sin liga).
+ * 2. Tope estricto de comisiones <= 100 bps (0%-1% ONLY, CERO excepciones por ballenas u OBI).
+ *    En v5.0.0, 94.7% de evaluaciones tenían fee=1000 bps (5/6 trades pagaron hasta 7.6% solo al entrar).
+ * 3. Escudo Anti-Inversión de Polaridad (STATUS_QUO_CONTINUES / NEGATED_EVENT):
+ *    evita el bug real de T-MXVY08T31G0S ("ceasefire continues through Jan 8?") donde el LLM
+ *    estimó 7% de probabilidad de ataque y lo devolvió como blind_yes_prob=0.07 en lugar de 0.93.
+ * 4. Confianza mínima elevada (BUY_NO >= 76%, BUY_YES >= 78%) y techo de edge implausible
+ *    (<= 28% sin catalizador STRONG_CONFIRMED, <= 38% absoluto).
+ * 5. Banda operativa ajustada [0.25, 0.78] y verificación de fee por lado dentro de evaluateSide.
  */
 
 const GDELT_DOC_API = "https://api.gdeltproject.org/api/v2/doc/doc";
 const TAVILY_API = "https://api.tavily.com/search";
 let lastGdeltCallMs = 0;
 
-const CRYPTO_EXCLUSION_REGEX =
-  /\b(bitcoin|btc|ethereum|eth|ether\b|solana|\bsol\b|xrp|ripple|dogecoin|doge|cardano|\bada\b|\bbnb\b|avalanche|avax|polkadot|chainlink|litecoin|toncoin|sui\b|aptos|pepe\b|shiba|bonk|memecoin|altcoin|cryptocurrency|crypto\b|token\b|defi|nft\b|blockchain|hyperliquid|binance|coinbase|airdrop|\bfdv\b|tether|usdc|usdt|stablecoin|halving|satoshi|vitalik|microstrategy|mstr\b)\b/i;
+export const MAX_BLIND_EDGE_NO_STRONG_PCT = 28.0;
+export const MAX_BLIND_EDGE_ABSOLUTE_PCT = 38.0;
+export const MIN_BLIND_CONF_YES = 78;
+export const MIN_BLIND_CONF_NO = 76;
 
-export function isExcludedCryptoMarket(question = "", description = "") {
-  const q = String(question || "");
-  if (CRYPTO_EXCLUSION_REGEX.test(q)) return true;
-  // Revisar título/tema cripto explícito en descripción corta sin bloquear mercados políticos que solo mencionen pago en USDC de Polymarket
-  const cleanDesc = String(description || "").replace(/\busdc\b/gi, "");
-  return /\b(bitcoin|ethereum|solana|cryptocurrency price|binance|coinbase|token launch|airdrop)\b/i.test(cleanDesc);
+export function detectQuestionPolarityType(question = "") {
+  const q = String(question || "").trim();
+  if (/\b(continues?|remains?|stays?|maintains?|survives?|holds?|still in|still holds|lasts? through|in effect through|without)\b/i.test(q)) {
+    return "STATUS_QUO_CONTINUES";
+  }
+  if (/\b(no new|no company|does not|do not|won't|will not|fails? to|never|avoid|prevent|neither)\b/i.test(q)) {
+    return "NEGATED_EVENT";
+  }
+  return "EVENT_OCCURS";
+}
+
+/**
+ * Guardia determinista anti-inversión de polaridad.
+ * Detecta cuando el LLM reporta la probabilidad de la RUPTURA/ATAQUE/ACCIÓN en vez de la
+ * probabilidad de que el status quo CONTINÚE o de que NO ocurra (caso real T-MXVY08T31G0S).
+ */
+export function checkPolarityConsistency(question = "", llmResult = {}) {
+  const polarityType = detectQuestionPolarityType(question);
+  if (polarityType === "EVENT_OCCURS") {
+    return { ok: true, polarityType, reason: null };
+  }
+
+  const baseRate = Number(llmResult.outside_view_base_rate);
+  const blindYes = Number(llmResult.blind_yes_prob);
+  const yesMeans = String(llmResult.yes_means || "").toLowerCase();
+  const reasoning = String(llmResult.reasoning || "").toLowerCase();
+  const newsFound = String(llmResult.news_found || "").toLowerCase();
+  const selfCheck = String(llmResult.polarity_self_check || "").toUpperCase();
+  const text = `${reasoning} ${newsFound}`;
+
+  // 1. Chequeo directo de `yes_means`: si pregunta "continues" pero `yes_means` describe un ataque/ruptura/fin
+  if (polarityType === "STATUS_QUO_CONTINUES" && yesMeans) {
+    const yesMeansDescribesBreak = /\b(attack\w*|strike\w*|military action|violat\w*|break\w*|collaps\w*|end(?:s|ing)?|fail\w*|breach\w*|war starts|resign\w*|default\w*)\b/i.test(yesMeans);
+    const yesMeansDescribesContinuation = /\b(continu\w*|remain\w*|stay\w*|hold\w*|maintain\w*|still|surviv\w*|last\w*|in effect|no\s+(?:\w+\s+){0,2}(?:attack|strike|military|violat|break|disrupt|escalat))\b/i.test(yesMeans);
+    if (yesMeansDescribesBreak && !yesMeansDescribesContinuation) {
+      return {
+        ok: false,
+        polarityType,
+        reason: `VETO_POLARITY_INVERSION_SUSPECTED (yes_means="${yesMeans.slice(0, 70)}" describe ruptura en pregunta de continuidad)`,
+      };
+    }
+  }
+
+  // 2. Chequeo de discrepancia entre selfCheck explícito y la polaridad de la pregunta
+  if (polarityType === "STATUS_QUO_CONTINUES" && selfCheck === "YES_IS_EVENT") {
+    return {
+      ok: false,
+      polarityType,
+      reason: "VETO_POLARITY_INVERSION_SUSPECTED (polarity_self_check=YES_IS_EVENT en pregunta STATUS_QUO_CONTINUES)",
+    };
+  }
+
+  // 3. Heurística forense del bug T-MXVY08T31G0S:
+  // Si es continuidad ("ceasefire continues") o negación ("no new mobilization"), pero el LLM pone
+  // baseRate <= 0.30 y blindYes <= 0.30 mientras razona que el ataque/evento disruptivo es raro o sin reportes.
+  const lowProbAssigned = Number.isFinite(baseRate) && Number.isFinite(blindYes) && baseRate <= 0.32 && blindYes <= 0.32;
+  const describesRareDisruption = /\b(rare|unlikely|low (?:base )?rate|no (?:verified|confirmed) reports?|no (?:confirmed )?(?:attack|strike|action|violation)|remains? in effect|holding)\b/i.test(text);
+  const mentionsDisruptiveAction = /\b(strike|strikes|attack|attacks|military action|escalation|violation|breach|collapse|break|mobilization|default|shutdown|resign)\b/i.test(text);
+  const explicitlyMentionsContinuationRate = /\b(continu\w*\s+(?:rate|prob\w*|odds|chance)\s*(?:is|of|~|around)?\s*(?:[0-2]?\d%|0\.[0-2]))\b/i.test(text);
+
+  if (lowProbAssigned && describesRareDisruption && mentionsDisruptiveAction && !explicitlyMentionsContinuationRate) {
+    return {
+      ok: false,
+      polarityType,
+      reason: `VETO_POLARITY_INVERSION_SUSPECTED (Pregunta ${polarityType}: LLM asignó BaseRate=${(baseRate * 100).toFixed(0)}%/BlindYES=${(blindYes * 100).toFixed(0)}% describiendo ruptura rara o sin reportes)`,
+    };
+  }
+
+  // 4. Si reporta `disruption_or_opposite_prob`, validar que blind_yes_prob sea coherente con (1 - opposite_prob)
+  const oppositeProbRaw = llmResult.disruption_or_opposite_prob;
+  if (oppositeProbRaw !== null && oppositeProbRaw !== undefined && Number.isFinite(Number(oppositeProbRaw))) {
+    let opp = Number(oppositeProbRaw);
+    if (opp > 1 && opp <= 100) opp = opp / 100;
+    if (opp >= 0 && opp <= 1 && Number.isFinite(blindYes)) {
+      const expectedYes = 1 - opp;
+      if (Math.abs(blindYes - expectedYes) > 0.20) {
+        return {
+          ok: false,
+          polarityType,
+          reason: `VETO_POLARITY_INVERSION_SUSPECTED (blind_yes_prob=${(blindYes * 100).toFixed(0)}% incompatible con 1 - disruption_prob=${(expectedYes * 100).toFixed(0)}%)`,
+        };
+      }
+    }
+  }
+
+  return { ok: true, polarityType, reason: null };
 }
 
 export function buildCleanSearchKeywords(question = "") {
@@ -276,19 +364,22 @@ export async function gatherVerifiedMarketNews({
 }
 
 /**
- * Gate determinista previo al LLM para ahorrar 85%+ de tokens diarios:
- * No gasta llamadas a Groq/Cerebras si el mercado ya descontó un salto violento,
- * no tiene ni noticias ni flujo de ballenas, o tiene comisiones altas sin flujo institucional.
+ * Gate determinista previo al LLM (v5.1.0 — CERO excepciones de comisión alta):
+ * - Bloquea mercados de lista negra (cripto, clima, tweets, GPU rental, farándula, modelos IA, deportes sin liga).
+ * - Bloquea TODO mercado con comisión > maxFeeRateBps (100 bps = 1% por defecto), aunque haya ballenas u OBI.
+ * - Bloquea saltos ya descontados y mercados sin noticias ni flujo de ballenas.
  */
 export function evaluatePreLlmGate({
   market,
   prelim,
   newsBundle,
+  maxFeeRateBps = getMaxNewsFeeRateBps(),
 } = {}) {
   const q = market?.question || "";
   const desc = market?.description || "";
-  if (isExcludedCryptoMarket(q, desc)) {
-    return { skip: true, reason: "VETO_CRYPTO_EXCLUDED_V5 (Criptomonedas desactivadas al 100% en v5.0.0)" };
+  const junk = getJunkMarketReason(q, desc);
+  if (junk) {
+    return { skip: true, reason: junk.reason };
   }
 
   if (!prelim?.yesTradable && !prelim?.noTradable) {
@@ -302,22 +393,16 @@ export function evaluatePreLlmGate({
     prelim?.noTradable ? noFeeBps : 9999
   );
 
+  if (minFeeBps > maxFeeRateBps) {
+    return {
+      skip: true,
+      reason: `VETO_FEE_TOO_HIGH_V51 (Fee=${minFeeBps}bps > ${maxFeeRateBps}bps máximo para Motor de Noticias — sin excepciones)`,
+    };
+  }
+
   const whaleTotal =
     Number(prelim?.tradeFlow?.whaleYesCount || 0) +
     Number(prelim?.tradeFlow?.whaleNoCount || 0);
-  const maxAbsObi = Math.max(
-    prelim?.yesTradable ? Math.abs(Number(prelim?.yesBook?.wObi ?? prelim?.yesBook?.obi ?? 0)) : 0,
-    prelim?.noTradable ? Math.abs(Number(prelim?.noBook?.wObi ?? prelim?.noBook?.obi ?? 0)) : 0
-  );
-
-  // Priorizar mercados 0% - 1% fee (<= 100 bps). Si el mercado cobra > 200 bps (ej. elecciones con 500 bps),
-  // solo permitir gastar LLM si hay actividad clara de ballenas o fuerte acumulación en el libro.
-  if (minFeeBps > 200 && whaleTotal === 0 && maxAbsObi < 0.22) {
-    return {
-      skip: true,
-      reason: `VETO_HIGH_FEE_WITHOUT_SMART_FLOW (Fee=${minFeeBps}bps > 200bps sin ballenas ni desequilibrio L2 >= 0.22)`,
-    };
-  }
 
   // Anti-Chasing / Ya Descontado antes de gastar tokens LLM:
   const absChange1h = Math.abs(Number(prelim?.change1h || 0));
@@ -343,7 +428,7 @@ export function evaluatePreLlmGate({
 }
 
 /**
- * Construye los mensajes del LLM de Pronóstico Ciego (Anti-Anchoring).
+ * Construye los mensajes del LLM de Pronóstico Ciego (Anti-Anchoring + Anti-Inversión de Polaridad).
  * REGLA ESTRICTA DE AUDITORÍA: Ningún precio de mercado (yesP, noP, bestBid, bestAsk, momentum)
  * puede aparecer en este prompt para impedir que el modelo se ancle al consenso actual.
  */
@@ -352,36 +437,45 @@ export function buildBlindSuperforecasterMessages({
   daysLeft,
   newsContext = "",
   todayIso = new Date().toISOString().slice(0, 10),
-  strategyVersion = "v5.0.0-multi-alpha",
+  strategyVersion = "v5.1.0-multi-alpha",
 } = {}) {
   const question = String(market?.question || "").trim();
   const rules = String(market?.description || "Standard Polymarket resolution rules.")
     .replace(/\s+/g, " ")
-    .slice(0, 600);
+    .slice(0, 700);
   const daysStr = Number.isFinite(Number(daysLeft)) ? Number(daysLeft).toFixed(1) : "unknown";
+  const polarityType = detectQuestionPolarityType(question);
+
+  const polarityAlert =
+    polarityType === "STATUS_QUO_CONTINUES"
+      ? `\nPOLARITY_CHECK_REQUIRED (STATUS_QUO_CONTINUES): YES means the status quo / ceasefire / arrangement CONTINUES or HOLDS (NO disruption occurs). If a strike/violation/breakdown has probability X (e.g. 10%), then blind_yes_prob MUST be 1 - X (e.g. 0.90), NOT X!`
+      : (polarityType === "NEGATED_EVENT"
+          ? `\nPOLARITY_CHECK_REQUIRED (NEGATED_EVENT): YES means the event does NOT happen. If the event occurring has probability X (e.g. 15%), then blind_yes_prob MUST be 1 - X (e.g. 0.85), NOT X!`
+          : `\nPOLARITY_CHECK: Confirm explicitly what YES and NO resolve to under RESOLUTION_RULES before outputting blind_yes_prob.`);
 
   return [
     {
       role: "system",
       content: `You are an elite calibrated Superforecaster (${strategyVersion}) applying Philip Tetlock's Reference Class Forecasting.
 You are deliberately BLIND to current market prices so you cannot anchor to crowd consensus.
-Follow this strict 3-step procedure:
-1. OUTSIDE VIEW (outside_view_base_rate): Estimate the historical base rate (0.02 to 0.98) for events of this exact class and timeframe. Remember that dramatic headlines, sudden regime changes, or strict deadline promises historically happen LESS often than media hype suggests.
-2. INSIDE VIEW (catalyst_direction & catalyst_strength): Evaluate ONLY the verified timestamped news provided and the literal RESOLUTION_RULES. Distinguish confirmed official actions ("STRONG_CONFIRMED") from rumors/commentary ("WEAK" or "NONE").
-3. BLIND CALIBRATED PROBABILITY (blind_yes_prob): Update from the base rate carefully to produce your true probability (0.02 to 0.98) that this market resolves YES strictly under RESOLUTION_RULES.
-If resolution rules are vague, contradictory, or unverified, set ambiguity_risk="HIGH".
+Follow this strict 4-step procedure:
+1. POLARITY FIRST: State literally what resolves YES ("yes_means") and what resolves NO ("no_means"). Set polarity_self_check to "YES_IS_CONTINUATION", "YES_IS_NEGATION", or "YES_IS_EVENT". If YES is a continuation/negation, estimate disruption_or_opposite_prob first and verify blind_yes_prob ≈ 1 - disruption_or_opposite_prob.
+2. OUTSIDE VIEW (outside_view_base_rate): Estimate the historical base rate (0.02 to 0.98) that YES resolves TRUE for events of this exact class and timeframe.
+3. INSIDE VIEW (catalyst_direction & catalyst_strength): Evaluate ONLY the verified timestamped news provided and the literal RESOLUTION_RULES. Distinguish confirmed official actions ("STRONG_CONFIRMED") from rumors/commentary ("WEAK" or "NONE").
+4. BLIND CALIBRATED PROBABILITY (blind_yes_prob): Update carefully from the base rate to produce your true probability (0.02 to 0.98) that YES resolves TRUE.
+If resolution rules are vague, contradictory, stale, or lack verifiable criteria, set ambiguity_risk="HIGH".
 Return ONLY raw valid JSON.`,
     },
     {
       role: "user",
       content: `TODAY: ${todayIso} | TIME_TO_DEADLINE_DAYS: ${daysStr}
 QUESTION: "${question}"
-RESOLUTION_RULES: "${rules}"
+RESOLUTION_RULES: "${rules}"${polarityAlert}
 VERIFIED_NEWS_CHRONOLOGY:
 ${String(newsContext || "No verified news.").slice(0, 1500)}
 
 Return JSON with this exact schema:
-{"outside_view_base_rate":0.02-0.98,"catalyst_direction":"FAVORS_YES"|"FAVORS_NO"|"NEUTRAL","catalyst_strength":"NONE"|"WEAK"|"MODERATE"|"STRONG_CONFIRMED","blind_yes_prob":0.02-0.98,"confidence":0-100,"ambiguity_risk":"LOW"|"MEDIUM"|"HIGH","news_found":"concise summary of verified catalyst or 'none'","reasoning":"concise superforecasting rationale citing base rate + specific rule/news evidence"}`,
+{"yes_means":"literal YES condition","no_means":"literal NO condition","polarity_self_check":"YES_IS_CONTINUATION"|"YES_IS_NEGATION"|"YES_IS_EVENT","disruption_or_opposite_prob":null|0.00-1.00,"outside_view_base_rate":0.02-0.98,"catalyst_direction":"FAVORS_YES"|"FAVORS_NO"|"NEUTRAL","catalyst_strength":"NONE"|"WEAK"|"MODERATE"|"STRONG_CONFIRMED","blind_yes_prob":0.02-0.98,"confidence":0-100,"ambiguity_risk":"LOW"|"MEDIUM"|"HIGH","news_found":"concise summary of verified catalyst or 'none'","reasoning":"concise superforecasting rationale citing base rate + specific rule/news evidence"}`,
     },
   ];
 }
@@ -395,7 +489,7 @@ function clampProb(v, fallback = 0.5) {
 
 /**
  * Compara determinísticamente la probabilidad ciega del Superforecaster contra el Order Book L2 real,
- * descontando slippage L2 + comisión Taker exacta del token + filtro asimétrico contra sesgo retail.
+ * con defensa en profundidad: fee cap por lado, anti-inversión de polaridad, techo de edge y confianza elevada.
  */
 export function evaluateBlindForecastEdge({
   llmResult = {},
@@ -403,7 +497,9 @@ export function evaluateBlindForecastEdge({
   market = {},
   refTradeUsdc = 1.5,
   calibrationPsi = 1.0,
+  maxFeeRateBps = DEFAULT_MAX_NEWS_FEE_RATE_BPS,
 } = {}) {
+  const polarityCheck = checkPolarityConsistency(market?.question || "", llmResult);
   const baseRate = clampProb(llmResult.outside_view_base_rate, 0.5);
   const rawBlindYes = clampProb(llmResult.blind_yes_prob, baseRate);
   const strength = String(llmResult.catalyst_strength || "NONE").toUpperCase();
@@ -411,18 +507,32 @@ export function evaluateBlindForecastEdge({
   const ambiguity = String(llmResult.ambiguity_risk || "MEDIUM").toUpperCase();
   const conf = Math.max(0, Math.min(100, Number(llmResult.confidence) || 0));
 
+  if (!polarityCheck.ok) {
+    return {
+      action: "SKIP",
+      consideredSide: null,
+      skipReason: polarityCheck.reason,
+      polarityType: polarityCheck.polarityType,
+      calibratedYesProb: Number(rawBlindYes.toFixed(4)),
+      baseRate,
+      conf,
+      ambiguity,
+      chosen: null,
+    };
+  }
+
   // Contracción Bayesiana hacia la tasa base histórica según calidad de evidencia (evita alucinaciones del LLM)
   const insideWeight =
     strength === "STRONG_CONFIRMED" ? 0.85 :
     strength === "MODERATE" ? 0.70 :
     strength === "WEAK" ? 0.50 : 0.30;
 
-  let shrunkYesProb = insideWeight * rawBlindYes + (1 - insideWeight) * baseRate;
+  const shrunkYesProb = insideWeight * rawBlindYes + (1 - insideWeight) * baseRate;
 
-  // Ajuste suave de calibración empírica (psi alrededor de 0.82-1.0: modera extremos si el historial mostró exceso de confianza)
-  const psi = Number.isFinite(Number(calibrationPsi)) ? Math.max(0.72, Math.min(1.05, Number(calibrationPsi) / 0.85)) : 1.0;
+  // Ajuste suave de calibración empírica (psi modera extremos; nunca infla por encima de 1.0)
+  const psi = Number.isFinite(Number(calibrationPsi)) ? Math.max(0.72, Math.min(1.0, Number(calibrationPsi) / 0.85)) : 1.0;
   const centered = shrunkYesProb - 0.5;
-  const calibratedYesProb = Math.max(0.03, Math.min(0.97, 0.5 + centered * Math.min(1.0, psi)));
+  const calibratedYesProb = Math.max(0.03, Math.min(0.97, 0.5 + centered * psi));
   const calibratedNoProb = 1 - calibratedYesProb;
 
   const evaluateSide = (side) => {
@@ -430,6 +540,9 @@ export function evaluateBlindForecastEdge({
     const tradable = isYes ? prelim?.yesTradable : prelim?.noTradable;
     const book = isYes ? prelim?.yesBook : prelim?.noBook;
     if (!tradable || !book?.isValid) return null;
+
+    const feeRateBps = Math.max(0, Number(book.feeRateBps ?? market?.takerBaseFee ?? 0));
+    if (feeRateBps > maxFeeRateBps) return null; // Defensa en profundidad: jamás operar lados > maxFeeRateBps
 
     const fairProb = isYes ? calibratedYesProb : calibratedNoProb;
     const walk = (Array.isArray(book.asks) && book.asks.length > 0)
@@ -451,9 +564,8 @@ export function evaluateBlindForecastEdge({
     if (!walk.isBuyFullyExecutable) return null;
 
     const execAsk = Number(walk.vwapAsk || book.bestAsk);
-    if (execAsk < 0.20 || execAsk > 0.78) return null; // Banda de valor: evita longshots <20¢ y techos >78¢ con riesgo de cola
+    if (execAsk < 0.25 || execAsk > 0.78) return null; // Banda de valor v5.1.0: evita loterías <25¢ y techos >78¢
 
-    const feeRateBps = Math.max(0, Number(book.feeRateBps ?? market?.takerBaseFee ?? 0));
     const entryTakerFeePerShare = (feeRateBps / 10000) * execAsk * (1 - execAsk);
     const estShares = Math.max(1, refTradeUsdc / execAsk);
     const gasPerShare = 0.004 / estShares;
@@ -499,7 +611,8 @@ export function evaluateBlindForecastEdge({
     return {
       action: "SKIP",
       consideredSide: calibratedYesProb >= 0.5 ? "YES" : "NO",
-      skipReason: "VETO_BAND_OR_LIQUIDITY (Fuera de banda operativa [20¢-78¢] o profundidad L2 insuficiente)",
+      skipReason: `VETO_FEE_BAND_OR_LIQUIDITY (Fuera de banda [25¢-78¢], fee > ${maxFeeRateBps}bps o profundidad L2 insuficiente)`,
+      polarityType: polarityCheck.polarityType,
       calibratedYesProb: Number(calibratedYesProb.toFixed(4)),
       baseRate,
       conf,
@@ -515,6 +628,14 @@ export function evaluateBlindForecastEdge({
     vetoes.push("VETO_AMBIGUOUS_RESOLUTION_RULES (Reglas ambiguas o alto riesgo de disputa UMA)");
   }
 
+  // Techo de divergencia implausible (detecta errores del modelo, noticias faltantes o polaridad invertida)
+  const maxAllowedEdge = strength === "STRONG_CONFIRMED"
+    ? MAX_BLIND_EDGE_ABSOLUTE_PCT
+    : MAX_BLIND_EDGE_NO_STRONG_PCT;
+  if (best.netEdgePct > maxAllowedEdge) {
+    vetoes.push(`VETO_IMPLAUSIBLE_BLIND_EDGE (Edge ${best.netEdgePct.toFixed(1)}% > ${maxAllowedEdge.toFixed(1)}% máx con catalizador=${strength}: posible dato faltante o error de lectura)`);
+  }
+
   // Bloqueo contra Smart Money / Ballenas opuestas
   if (best.opposingWhales >= 2 && best.sideWhales === 0) {
     vetoes.push(`VETO_OPPOSING_WHALES (${best.opposingWhales} ballenas institucionales operando en contra)`);
@@ -523,10 +644,10 @@ export function evaluateBlindForecastEdge({
     vetoes.push(`VETO_ADVERSE_ORDERFLOW (WOBI=${best.obi.toFixed(2)}, Cinta=${best.sideTape.toFixed(2)})`);
   }
 
-  // Umbral Asimétrico (Sesgo de Optimismo Retail en Polymarket):
+  // Umbral Asimétrico (Sesgo de Optimismo Retail en Polymarket + confianza elevada v5.1.0):
   if (best.side === "YES") {
-    if (conf < 74) {
-      vetoes.push(`Confianza ${conf}% < 74% mínima para BUY_YES`);
+    if (conf < MIN_BLIND_CONF_YES) {
+      vetoes.push(`Confianza ${conf}% < ${MIN_BLIND_CONF_YES}% mínima para BUY_YES`);
     }
     if (strength !== "MODERATE" && strength !== "STRONG_CONFIRMED") {
       vetoes.push(`BUY_YES requiere catalizador MODERATE/STRONG_CONFIRMED (actual=${strength})`);
@@ -540,8 +661,8 @@ export function evaluateBlindForecastEdge({
   } else {
     // BUY_NO: fade de sobreprecio retail
     const minNoEdge = (best.feeRateBps === 0 && best.sideWhales >= 1) ? 4.8 : 5.5;
-    if (conf < 70) {
-      vetoes.push(`Confianza ${conf}% < 70% mínima para BUY_NO`);
+    if (conf < MIN_BLIND_CONF_NO) {
+      vetoes.push(`Confianza ${conf}% < ${MIN_BLIND_CONF_NO}% mínima para BUY_NO`);
     }
     if (direction === "FAVORS_YES" && strength === "STRONG_CONFIRMED") {
       vetoes.push("Catalizador confirmado contradice BUY_NO (STRONG_CONFIRMED FAVORS_YES)");
@@ -556,6 +677,7 @@ export function evaluateBlindForecastEdge({
       action: "SKIP",
       consideredSide: best.side,
       skipReason: vetoes.join(" · "),
+      polarityType: polarityCheck.polarityType,
       calibratedYesProb: Number(calibratedYesProb.toFixed(4)),
       baseRate,
       conf,
@@ -568,6 +690,7 @@ export function evaluateBlindForecastEdge({
     action: best.action,
     consideredSide: best.side,
     skipReason: null,
+    polarityType: polarityCheck.polarityType,
     calibratedYesProb: Number(calibratedYesProb.toFixed(4)),
     baseRate,
     conf,

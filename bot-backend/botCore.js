@@ -8,11 +8,21 @@ import { REAL_TRADING_RULES, computeRealTradePlan, isSameAddress, sumOpenExposur
 import { createRuntimeOwner, withRuntimeLock } from './runtimeLocks.js';
 import { evaluateSportsMarket, inferSportLeagueFromQuestion, computeNoVigProbabilities } from './engines/sportsOracle.js';
 import {
+  STRATEGY_ALLOWED_CATEGORIES,
+  getJunkMarketReason,
+  detectMarketCategory,
+  isFeeAllowedForCategory,
+  getMaxNewsFeeRateBps,
+  isSportsOracleConfigured,
+} from './engines/marketFilters.js';
+import {
   isExcludedCryptoMarket,
   gatherVerifiedMarketNews,
   evaluatePreLlmGate,
   buildBlindSuperforecasterMessages,
   evaluateBlindForecastEdge,
+  detectQuestionPolarityType,
+  checkPolarityConsistency,
 } from './engines/newsSuperforecaster.js';
 import {
   isV5StrategyVersion,
@@ -25,6 +35,11 @@ export {
   evaluateSportsMarket,
   computeNoVigProbabilities,
   isExcludedCryptoMarket,
+  getJunkMarketReason,
+  detectMarketCategory,
+  isFeeAllowedForCategory,
+  detectQuestionPolarityType,
+  checkPolarityConsistency,
   buildBlindSuperforecasterMessages,
   evaluateBlindForecastEdge,
   computeV5ExitTargets,
@@ -61,8 +76,8 @@ const MAX_SPREAD_CENTS = getNumberEnv("MAX_SPREAD_CENTS", 0.03);
 const MIN_BOOK_DEPTH_USD = getNumberEnv("MIN_BOOK_DEPTH_USD", 15);
 const MIN_AI_CONFIDENCE = getNumberEnv("MIN_AI_CONFIDENCE", 70);
 const MIN_NET_EDGE_PCT = getNumberEnv("MIN_NET_EDGE_PCT", 4.5);
-export const STRATEGY_VERSION = getEnv("STRATEGY_VERSION", "v5.0.0-multi-alpha");
-export const ALLOWED_TRADING_CATEGORIES = ["POLITICS", "FINANCE", "SPORTS", "SCIENCE", "OTHER"];
+export const STRATEGY_VERSION = getEnv("STRATEGY_VERSION", "v5.1.0-multi-alpha");
+export const ALLOWED_TRADING_CATEGORIES = [...STRATEGY_ALLOWED_CATEGORIES];
 const CRITICAL_LOOP_LOCK_TTL_SECONDS = Math.max(30, Math.floor(getNumberEnv("CRITICAL_LOOP_LOCK_TTL_SECONDS", 180)));
 const DB_READINESS_TTL_MS = Math.max(30_000, Math.floor(getNumberEnv("DB_READINESS_TTL_MS", 300_000)));
 
@@ -1073,19 +1088,8 @@ function parseTokenIds(m = {}) {
 
   return { yesTokenId: null, noTokenId: null };
 }
-export function detectCategory(q = "") {
-  const t = String(q || "").toLowerCase();
-  if (isExcludedCryptoMarket(t)) return "CRYPTO";
-  if (
-    /\b(vs\.?|handicap|esports|hle|g2|t1|gen\.g|fnatic|nba|nfl|mlb|nhl|ufc|mma|fifa|uefa|premier league|epl|la liga|laliga|serie a|bundesliga|ligue 1|mls|libertadores|champions league|europa league|real madrid|barcelona|atletico madrid|arsenal|chelsea|liverpool|manchester city|man city|manchester united|man utd|tottenham|aston villa|newcastle|juventus|inter milan|ac milan|napoli|bayern munich|borussia dortmund|dortmund|bayer leverkusen|psg|paris saint-germain|inter miami|lakers|warriors|knicks|76ers|celtics|bucks|nuggets|chiefs|eagles|bills|ravens|49ers|tennis|atp|wta|grand slam|formula 1|f1|boxing|playoffs|super bowl|world cup|end in a draw|\bfc\b|\bcf\b)\b/i.test(t)
-  ) {
-    return "SPORTS";
-  }
-  if (/\b(election|president|congress|senate|house of representatives|governor|mayor|vote|party|democrat|republican|gop|biden|trump|harris|vance|newsom|minister|parliament|ceasefire|ukraine|russia|israel|iran|gaza|hamas|hezbollah|china|taiwan|tariff|sanction|nato|supreme court|politic|united nations|eu\b|european union|regime|treaty|embassy|military|strike|invasion)\b/i.test(t)) return "POLITICS";
-  if (/\b(fed|fomc|interest rate|rate cut|rate hike|cpi|gdp|inflation|recession|s&p|nasdaq|dow jones|earnings|ipo|bond|treasury|yield|oil|wti|brent|gold|silver|dollar|forex|unemployment|payroll|central bank|ecb|boj)\b/i.test(t)) return "FINANCE";
-  if (/\b(ai|openai|gpt|chatgpt|claude|anthropic|gemini|deepseek|llama|llm|agi|nasa|spacex|starship|fda|vaccine|clinical trial|fusion|quantum|semiconductor|nvidia|apple|microsoft|tesla)\b/i.test(t)) return "SCIENCE";
-  if (/\b(oscar|grammy|emmy|golden globe|box office|movie|film|netflix|disney|spotify|taylor swift|drake|beyonce|gta|album|billboard|celebrity)\b/i.test(t)) return "ENTERTAINMENT";
-  return "OTHER";
+export function detectCategory(q = "", description = "") {
+  return detectMarketCategory(q, description);
 }
 
 function inferSignalTypesFromText(news = "", reasoning = "", edgePct = 0) {
@@ -1568,10 +1572,26 @@ async function fetchAllMarkets(onProgress) {
 
 // ── SCORING PRELIMINAR CUANTITATIVO ──
 export function preliminaryScore(m, prevSnapshot) {
-  // 0. ESTRATEGIA v5.0.0-multi-alpha (CERO CRIPTO — Deportes Pre-Match No-Vig + Geopolítica/Macro/Política Ciega):
-  const cat = m._cat || detectCategory(m.question || "");
-  if (!ALLOWED_TRADING_CATEGORIES.includes(cat) || isExcludedCryptoMarket(m.question || "", m.description || "")) {
-    return { score: 0, signals: [], skip: true, skipReason: "EXCLUDED_CRYPTO_OR_CATEGORY_V5" };
+  // 0. ESTRATEGIA v5.1.0-multi-alpha:
+  //    - CERO cripto, clima, conteo de tweets, alquiler GPU, farándula, modelos IA ni deportes sin liga.
+  //    - Solo POLITICS (incluye geopolítica y legislación), FINANCE (macro) y SPORTS (solo si ODDS_API_KEY está activa).
+  const junk = getJunkMarketReason(m.question || "", m.description || "");
+  if (junk) {
+    return { score: 0, signals: [], skip: true, skipReason: junk.code };
+  }
+
+  const cat = m._cat || detectCategory(m.question || "", m.description || "");
+  if (!ALLOWED_TRADING_CATEGORIES.includes(cat)) {
+    return { score: 0, signals: [], skip: true, skipReason: "EXCLUDED_CATEGORY_V51" };
+  }
+
+  if (cat === "SPORTS" && !isSportsOracleConfigured()) {
+    return { score: 0, signals: [], skip: true, skipReason: "SPORTS_ORACLE_NOT_CONFIGURED" };
+  }
+
+  // Pre-filtro rápido de comisión cuando Gamma ya la expone (ahorra probes al CLOB)
+  if (cat !== "SPORTS" && Number.isFinite(Number(m.takerBaseFee)) && Number(m.takerBaseFee) > getMaxNewsFeeRateBps()) {
+    return { score: 0, signals: [], skip: true, skipReason: "FEE_TOO_HIGH_GAMMA_V51" };
   }
 
   // 1. Validar que el mercado tenga Order Book activo en CLOB
@@ -1634,7 +1654,11 @@ export function preliminaryScore(m, prevSnapshot) {
 
   if (cat === "POLITICS" || cat === "FINANCE") {
     signals.push("LOW_FEE_MACRO_GEO");
-    score += 14;
+    score += 18;
+    if (m.feesEnabled === false || Number(m.takerBaseFee) === 0) {
+      signals.push("ZERO_FEE_HINT");
+      score += 12;
+    }
   } else if (cat === "SPORTS" && inferSportLeagueFromQuestion(m.question || "", m.description || "")) {
     signals.push("SUPPORTED_SPORT_LEAGUE");
     score += 14;
@@ -1732,8 +1756,10 @@ function isSideMicrostructureTradable(book) {
 async function selectOrderBookVerifiedCandidates(scoredMarkets, targetCount) {
   const verified = [];
   const seenMarkets = new Set();
-  const maxProbes = Math.min(scoredMarkets.length, Math.max(targetCount * 8, 24));
-  const poolSize = Math.max(targetCount * 3, 12);
+  // v5.1.0: sondear hasta 60 candidatos para alcanzar los mercados 0%-1% fee (Geopolítica/Macro) aunque haya ruido de alto volumen
+  const maxProbes = Math.min(scoredMarkets.length, Math.max(targetCount * 12, 60));
+  const poolSize = Math.max(targetCount * 4, 15);
+  let droppedHighFee = 0;
 
   for (let i = 0; i < maxProbes && verified.length < poolSize; i++) {
     const item = scoredMarkets[i];
@@ -1744,14 +1770,14 @@ async function selectOrderBookVerifiedCandidates(scoredMarkets, targetCount) {
     const marketKey = String(m.id || m.conditionId || m.question || "");
     if (marketKey && seenMarkets.has(marketKey)) continue;
 
-    // Guardia Anti-Correlación Temática por Activo: no abrir otro trade sobre el mismo criptoactivo que ya esté abierto en cartera
+    // Guardia Anti-Correlación Temática
     if (hasCorrelatedOpenPosition(m, botState.trades)) continue;
 
     const cooldownCheck = isMarketInCooldown(m.id, m.conditionId, m.question);
     if (cooldownCheck.blocked) continue;
 
     const condId = m.conditionId || m.condition_id || null;
-    const cat = m._cat || detectCategory(m.question || "");
+    const cat = m._cat || detectCategory(m.question || "", m.description || "");
     const [yesBook, noBook, tradeFlow] = await Promise.all([
       pre.yesTokenId ? getOrderBookSnapshot(pre.yesTokenId) : Promise.resolve({ isValid: false, reason: 'NO_YES_TOKEN' }),
       pre.noTokenId ? getOrderBookSnapshot(pre.noTokenId) : Promise.resolve({ isValid: false, reason: 'NO_NO_TOKEN' }),
@@ -1780,7 +1806,6 @@ async function selectOrderBookVerifiedCandidates(scoredMarkets, targetCount) {
       const sportsMatch = await evaluateSportsMarket({ market: m, prelim: pre });
       pre.sportsOracle = sportsMatch;
       if (!sportsMatch.matched) {
-        // En deportes exigimos cuota externa real pre-match verificada; si no existe, descartamos sin ocupar cupo de análisis
         continue;
       }
       const yesEdge = (yesTradable && yesBook?.isValid) ? (sportsMatch.mathYesProb - yesBook.bestAsk) : -1;
@@ -1791,8 +1816,13 @@ async function selectOrderBookVerifiedCandidates(scoredMarkets, targetCount) {
         yesTradable ? asNumber(yesBook?.feeRateBps, 0) : 9999,
         noTradable ? asNumber(noBook?.feeRateBps, 0) : 9999
       );
-      if (minFeeBps === 0) feePriorityBonus = 0.45;
-      else if (minFeeBps <= 100) feePriorityBonus = 0.25;
+      // v5.1.0: filtro duro de comisión — descarta mercados > 100 bps (1%) SIN ocupar cupo del LLM
+      if (!isFeeAllowedForCategory(cat, minFeeBps)) {
+        droppedHighFee += 1;
+        continue;
+      }
+      if (minFeeBps === 0) feePriorityBonus = 0.80;
+      else if (minFeeBps <= 100) feePriorityBonus = 0.40;
     }
     pre.oracleGrossEdge = Number(oracleGrossEdge.toFixed(4));
 
@@ -1835,11 +1865,12 @@ async function selectOrderBookVerifiedCandidates(scoredMarkets, targetCount) {
     verified.push({ m, pre });
   }
 
-  // v3.1.0: Ordenar para que los mercados con ventaja real del Oráculo Cripto (>= +4.0¢) entren primero a IA Profunda
   verified.sort((a, b) => (b.pre.alphaScore || 0) - (a.pre.alphaScore || 0));
   const selected = verified.slice(0, Math.max(2, targetCount));
   if (selected.length > 0) {
-    addLog(`🎯 [ALPHA PRE-GROQ] Ranking S_pre: ${selected.map(v => `${v.pre.alphaScore.toFixed(2)} (EdgeOráculo:${((v.pre.oracleGrossEdge || 0) * 100).toFixed(1)}¢)`).join(" > ")} (pool ${verified.length})`, "FILTER");
+    addLog(`🎯 [ALPHA PRE-LLM v5.1] Ranking S_pre: ${selected.map(v => `${v.pre.alphaScore.toFixed(2)} (cat=${v.m._cat}, fee=${Math.min(v.pre.yesTradable ? asNumber(v.pre.yesBook?.feeRateBps, 0) : 9999, v.pre.noTradable ? asNumber(v.pre.noBook?.feeRateBps, 0) : 9999)}bps)`).join(" > ")} (pool ${verified.length}, descartados fee alto: ${droppedHighFee})`, "FILTER");
+  } else if (droppedHighFee > 0) {
+    addLog(`🛡 [FEE GUARD v5.1] ${droppedHighFee} mercados descartados por comisión > ${getMaxNewsFeeRateBps()} bps (sin candidatos 0%-1% fee en este ciclo).`, "FILTER");
   }
   return selected;
 }
@@ -3081,9 +3112,9 @@ function computeQuantPositionSize(maxAllowedAmount, analysis, sideBook) {
   return roundMoney(sized);
 }
 
-// ── MOTOR MULTI-ALPHA v5.0.0 (Motor 1: Deportes Sharp No-Vig | Motor 2: Superforecaster Ciego Anti-Anclaje) ──
+// ── MOTOR MULTI-ALPHA v5.1.0 (Motor 1: Deportes Sharp No-Vig | Motor 2: Superforecaster Ciego 0%-1% Fee) ──
 export async function deepAnalyze(m, prelim) {
-  const cat = m._cat || detectCategory(m.question || "");
+  const cat = m._cat || detectCategory(m.question || "", m.description || "");
   const marketId = m.id || m.conditionId;
   const refTradeUsdc = Math.max(
     1.0,
@@ -3095,13 +3126,15 @@ export async function deepAnalyze(m, prelim) {
     asNumber(prelim?.noBook?.feeRateBps, 0)
   );
 
-  // 0. Bloqueo duro 100% anti-cripto en v5.0.0
-  if (cat === "CRYPTO" || isExcludedCryptoMarket(m.question || "", m.description || "")) {
+  // 0. Defensa en profundidad: bloqueo duro de cripto y mercados lista negra (clima, tweets, GPU, farándula, modelos IA, deportes sin liga)
+  const junk = getJunkMarketReason(m.question || "", m.description || "");
+  if (junk || !ALLOWED_TRADING_CATEGORIES.includes(cat)) {
+    const reason = junk ? junk.reason : `VETO_CATEGORY_EXCLUDED_V51 (Categoría=${cat} fuera de POLITICS/FINANCE/SPORTS)`;
     return {
       action: "SKIP",
       raw_action: "SKIP",
       considered_side: null,
-      skip_reason: "VETO_CRYPTO_EXCLUDED_V5 (Criptomonedas desactivadas al 100% en v5.0.0)",
+      skip_reason: reason,
       confidence: 0,
       edge_pct: 0,
       score: 0,
@@ -3109,7 +3142,7 @@ export async function deepAnalyze(m, prelim) {
       signal_types: [],
       news_found: "",
       news_source: "none",
-      reasoning: "[V5 CRYPTO BLOCK] Mercado cripto excluido por política estratégica.",
+      reasoning: `[V5.1 UNIVERSE BLOCK] ${reason}`,
       fee_rate_bps: defaultFeeBps,
       strategy_version: STRATEGY_VERSION,
     };
@@ -3274,10 +3307,12 @@ export async function deepAnalyze(m, prelim) {
     botState.newsCache[marketId].category = cat;
   }
 
+  const maxNewsFeeBps = getMaxNewsFeeRateBps();
   const preGate = evaluatePreLlmGate({
     market: m,
     prelim,
     newsBundle,
+    maxFeeRateBps: maxNewsFeeBps,
   });
 
   if (preGate.skip) {
@@ -3328,12 +3363,14 @@ export async function deepAnalyze(m, prelim) {
     market: m,
     refTradeUsdc,
     calibrationPsi: calibFeedback.psi,
+    maxFeeRateBps: maxNewsFeeBps,
   });
 
   const chosen = verdict.chosen;
   const computedScore = verdict.action === "SKIP"
     ? 0
     : computeSignalScore(prelim?.score || 60, verdict.conf, chosen?.netEdgePct || 0, 4, 80);
+  const yesMeansTag = llmResult.yes_means ? ` | YesMeans="${String(llmResult.yes_means).slice(0, 60)}"` : "";
 
   return {
     action: verdict.action,
@@ -3372,7 +3409,7 @@ export async function deepAnalyze(m, prelim) {
       ? llmResult.news_found
       : (newsBundle.snippet !== "none" ? newsBundle.snippet : ""),
     news_source: newsBundle.source,
-    reasoning: `[${STRATEGY_VERSION} | BLIND_SUPERFORECASTER | BaseRate=${(verdict.baseRate * 100).toFixed(0)}% -> BlindYES=${(verdict.calibratedYesProb * 100).toFixed(1)}% | Fee=${chosen ? chosen.feeRateBps : defaultFeeBps}bps${verdict.skipReason ? ` | Veto: ${verdict.skipReason}` : ""}] ${llmResult.reasoning || ""}`.trim(),
+    reasoning: `[${STRATEGY_VERSION} | BLIND_SUPERFORECASTER | Polarity=${verdict.polarityType || "EVENT_OCCURS"}${yesMeansTag} | BaseRate=${(verdict.baseRate * 100).toFixed(0)}% -> BlindYES=${(verdict.calibratedYesProb * 100).toFixed(1)}% | Fee=${chosen ? chosen.feeRateBps : defaultFeeBps}bps${verdict.skipReason ? ` | Veto: ${verdict.skipReason}` : ""}] ${llmResult.reasoning || ""}`.trim(),
     strategy_version: STRATEGY_VERSION,
     _newsCached: newsBundle.usedCache,
   };
@@ -4007,7 +4044,7 @@ export async function runFullScan() {
           const tokenIds = parseTokenIds(rawMarket);
           const m = {
             ...rawMarket,
-            _cat: detectCategory(rawMarket.question),
+            _cat: detectCategory(rawMarket.question, rawMarket.description),
             _yesTokenId: tokenIds.yesTokenId,
             _noTokenId: tokenIds.noTokenId,
           };
@@ -4089,9 +4126,14 @@ export async function runFullScan() {
           await new Promise(res => setTimeout(res, 200));
         }
 
-        // ── FASE 2.2 y 3A (v3.0.0-crypto-oracle): ORDENAMIENTO SIMPLE POR EDGE DEL ORÁCULO ──
-        // Se eliminan el Torneo complejo y el Zombie Trade Swap (que cerraba posiciones pagando doble spread).
-        approvedQueue.sort((a, b) => asNumber(b.analysis?.edge_pct, 0) - asNumber(a.analysis?.edge_pct, 0));
+        // v5.1.0: Priorizar oportunidades 0% fee y Sharp Sports Odds verificados sobre edges altos aislados
+        const rankPriority = (entry) => {
+          const feeBps = Math.max(0, asNumber(entry.analysis?.fee_rate_bps, 0));
+          const isSharpSports = entry.analysis?.news_source === "SharpOddsNoVig";
+          const edgeScore = Math.min(25, asNumber(entry.analysis?.edge_pct, 0));
+          return edgeScore + (isSharpSports ? 3.0 : 0) + (feeBps === 0 ? 4.0 : 0) - (feeBps / 50);
+        };
+        approvedQueue.sort((a, b) => rankPriority(b) - rankPriority(a));
 
         for (const { m, pre, analysis, sig } of approvedQueue) {
           try {
